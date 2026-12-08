@@ -2488,6 +2488,7 @@ impl EnvelopeSolver for BuildingEnvelope {
             // Scheduled ventilation (e.g., night ventilation for Case 650)
             let vent_flow = zone.input.scheduled_ventilation_flow(
                 hour,
+                dow,
                 zone.input.volume,
                 zone.temp,
                 t_outdoor,

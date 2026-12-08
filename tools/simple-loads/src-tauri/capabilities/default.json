@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default permissions. File dialogs and engine runs go through the app's own commands.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

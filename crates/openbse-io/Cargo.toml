@@ -10,7 +10,7 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 serde_ignored = { workspace = true }
-serde_json = "1"
+serde_json = { workspace = true }
 csv = { workspace = true }
 log = { workspace = true }
 openbse-core = { workspace = true }

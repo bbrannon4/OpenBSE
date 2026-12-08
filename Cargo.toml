@@ -13,7 +13,7 @@ members = [
     "crates/openbse-cosim",
     "crates/openbse-standards",
 ]
-exclude = ["tools/editor/src-tauri"]
+exclude = ["tools/editor/src-tauri", "tools/simple-loads/src-tauri"]
 resolver = "2"
 
 [workspace.package]
@@ -40,6 +40,7 @@ openbse-standards = { path = "crates/openbse-standards" }
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 serde_ignored = "0.1"
+serde_json = "1"
 csv = "1"
 thiserror = "2"
 petgraph = "0.6"

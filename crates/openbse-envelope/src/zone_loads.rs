@@ -363,6 +363,9 @@ pub struct VentilationTopLevel {
     /// Only ventilate when outdoor temp < indoor temp
     #[serde(default)]
     pub outdoor_temp_must_be_lower: Option<bool>,
+    /// Optional day-of-week filter, e.g. `[weekday]`. Empty applies every day.
+    #[serde(default)]
+    pub days: Vec<crate::zone::DayFilter>,
 }
 
 fn default_end_hour() -> u32 {

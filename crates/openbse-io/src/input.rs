@@ -35,8 +35,17 @@ pub use openbse_envelope::SolarDistributionMethod;
 pub struct ModelInput {
     /// Simulation settings
     pub simulation: SimulationSettings,
-    /// Weather file paths (supports multiple for multi-year runs)
+    /// Weather file paths (supports multiple for multi-year runs).
+    /// Optional for `run_mode: design_loads` when `site` is given.
+    #[serde(default)]
     pub weather_files: Vec<String>,
+    /// Site location — overrides the weather file header. Required for
+    /// `run_mode: design_loads` when no weather file is supplied.
+    #[serde(default)]
+    pub site: Option<crate::loads::SiteInput>,
+    /// ASHRAE design-condition loads (used when `simulation.run_mode: design_loads`).
+    #[serde(default)]
+    pub design_loads: Option<crate::loads::DesignLoadsInput>,
     /// Design days for autosizing
     #[serde(default)]
     pub design_days: Vec<DesignDayInput>,
@@ -308,17 +317,20 @@ pub struct SimulationSettings {
     #[serde(default)]
     pub infiltration_interaction: openbse_envelope::InfiltrationInteraction,
 
-    /// Monthly ground surface temperatures [°C] for surfaces with `boundary: ground`.
+    /// Ground surface temperatures [°C] for surfaces with `boundary: ground`.
     ///
-    /// 12 values, January through December. Matches EnergyPlus
-    /// `Site:GroundTemperature:BuildingSurface`. Default: 18°C all months
-    /// (E+ default when no BuildingSurface object is present).
+    /// Either 12 monthly values, January through December (matches EnergyPlus
+    /// `Site:GroundTemperature:BuildingSurface`), or `weather_file` to use the
+    /// shallowest monthly ground temperature profile in the EPW header.
+    /// Default: 18°C all months (E+ default when no BuildingSurface object is
+    /// present).
     ///
     /// ```yaml
     /// ground_surface_temperatures: [18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18]
+    /// ground_surface_temperatures: weather_file
     /// ```
     #[serde(default = "default_ground_surface_temps")]
-    pub ground_surface_temperatures: Vec<f64>,
+    pub ground_surface_temperatures: GroundSurfaceTemperatures,
 
     /// Evaluate the HVAC mode predictor with the CURRENT timestep's gains and
     /// weather (default true, as E+'s `calcPredictedSystemLoad` does).
@@ -459,6 +471,24 @@ pub struct SimulationSettings {
     /// ```
     #[serde(default = "default_run_parametrics")]
     pub run_parametrics: bool,
+
+    /// What the run computes.
+    ///
+    /// - `annual` (default): full annual (run-period) simulation.
+    /// - `design_loads`: ASHRAE design-condition heating and cooling loads
+    ///   only (see the top-level `design_loads:` section). No weather file
+    ///   is needed when `site:` is given.
+    #[serde(default)]
+    pub run_mode: RunMode,
+}
+
+/// Simulation run mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    #[default]
+    Annual,
+    DesignLoads,
 }
 
 fn default_run_parametrics() -> bool {
@@ -477,8 +507,23 @@ pub struct HolidayDate {
     pub day: u32,
 }
 
-fn default_ground_surface_temps() -> Vec<f64> {
-    vec![18.0; 12]
+/// Ground surface temperatures: explicit monthly values or a named source.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum GroundSurfaceTemperatures {
+    Monthly(Vec<f64>),
+    Source(GroundSurfaceTempSource),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroundSurfaceTempSource {
+    /// Shallowest monthly profile from the EPW `GROUND TEMPERATURES` header.
+    WeatherFile,
+}
+
+fn default_ground_surface_temps() -> GroundSurfaceTemperatures {
+    GroundSurfaceTemperatures::Monthly(vec![18.0; 12])
 }
 fn default_current_timestep_predictor() -> bool {
     true
@@ -4244,7 +4289,11 @@ fn build_graph_impl(
                         d.leakage_fraction,
                         &d.ambient_zone,
                     );
-                    duct.ground_temperatures = model.simulation.ground_surface_temperatures.clone();
+                    if let GroundSurfaceTemperatures::Monthly(m) =
+                        &model.simulation.ground_surface_temperatures
+                    {
+                        duct.ground_temperatures = m.clone();
+                    }
                     duct.submeter = d.submeter.clone();
                     graph.add_air_component(Box::new(duct))
                 }
@@ -5116,6 +5165,7 @@ fn resolve_zone_loads(model: &ModelInput) -> Vec<openbse_envelope::ZoneInput> {
                     ach_rate: resolved_ach,
                     min_indoor_temp: vent.min_indoor_temp,
                     outdoor_temp_must_be_lower: vent.outdoor_temp_must_be_lower,
+                    days: vent.days.clone(),
                 });
             }
         }
@@ -6609,11 +6659,13 @@ pub fn validate_model(model: &ModelInput) -> ValidationResult {
 
     // ── Validate ground surface temperatures ───────────────────────────────
 
-    let ground_temps = model.simulation.ground_surface_temperatures.len();
-    if ground_temps != 12 {
-        result.severe(format!(
-            "simulation.ground_surface_temperatures needs 12 monthly values, got {ground_temps}"
-        ));
+    if let GroundSurfaceTemperatures::Monthly(m) = &model.simulation.ground_surface_temperatures {
+        let ground_temps = m.len();
+        if ground_temps != 12 {
+            result.severe(format!(
+                "simulation.ground_surface_temperatures needs 12 monthly values, got {ground_temps}"
+            ));
+        }
     }
 
     // ── Validate water heater ambient zones ────────────────────────────────
@@ -7777,6 +7829,34 @@ air_loops:
             0,
             "{}",
             validation.to_err_file()
+        );
+    }
+
+    #[test]
+    fn test_ground_surface_temperatures_forms() {
+        let base = "weather_files: [w.epw]\nsimulation:\n  timesteps_per_hour: 1\n";
+        let model = parse_model_yaml(base).unwrap();
+        assert_eq!(
+            model.simulation.ground_surface_temperatures,
+            GroundSurfaceTemperatures::Monthly(vec![18.0; 12])
+        );
+
+        let model = parse_model_yaml(&format!(
+            "{base}  ground_surface_temperatures: weather_file\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            model.simulation.ground_surface_temperatures,
+            GroundSurfaceTemperatures::Source(GroundSurfaceTempSource::WeatherFile)
+        );
+
+        let model = parse_model_yaml(&format!(
+            "{base}  ground_surface_temperatures: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            model.simulation.ground_surface_temperatures,
+            GroundSurfaceTemperatures::Monthly((1..=12).map(f64::from).collect())
         );
     }
 
