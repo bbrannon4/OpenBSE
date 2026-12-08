@@ -85,6 +85,8 @@ No circular dependencies. Components implement traits (`AirComponent`, `PlantCom
 
 The **desktop editor** (`openbse-editor`) is a Tauri + React app in `tools/editor/` that provides a GUI for editing YAML model files with schema validation, selecting weather files, and running simulations with real-time output streaming — all without touching the command line.
 
+**Simple Loads** (`tools/simple-loads/`) is a deliberately limited, browser-only companion for quick zone-by-zone loads models: no geometry, just zones, thermal templates, schedules and constructions. It exports an OpenBSE YAML file that the desktop editor can open and expand. See [`tools/simple-loads/README.md`](tools/simple-loads/README.md).
+
 ### Core Design Principles
 
 1. **Graph-Based Topology** — Users describe components and connections. The engine builds the directed graph, creates internal nodes, and determines simulation order automatically.

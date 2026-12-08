@@ -88,6 +88,58 @@ impl Default for IdealLoadsAirSystem {
     }
 }
 
+/// Day-of-week filter for hourly schedule entries.
+///
+/// `weekday` covers Monday–Friday and `weekend` covers Saturday and Sunday.
+/// Holidays (from `simulation.holidays`) match only `holiday`, so an entry
+/// limited to weekdays does not run on a weekday holiday.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DayFilter {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+    Weekday,
+    Weekend,
+    Holiday,
+}
+
+impl DayFilter {
+    /// Whether this filter includes `day_of_week` (1=Monday … 7=Sunday, 8=holiday).
+    pub fn matches(self, day_of_week: u32) -> bool {
+        match self {
+            DayFilter::Monday => day_of_week == 1,
+            DayFilter::Tuesday => day_of_week == 2,
+            DayFilter::Wednesday => day_of_week == 3,
+            DayFilter::Thursday => day_of_week == 4,
+            DayFilter::Friday => day_of_week == 5,
+            DayFilter::Saturday => day_of_week == 6,
+            DayFilter::Sunday => day_of_week == 7,
+            DayFilter::Weekday => (1..=5).contains(&day_of_week),
+            DayFilter::Weekend => day_of_week == 6 || day_of_week == 7,
+            DayFilter::Holiday => day_of_week == 8,
+        }
+    }
+}
+
+/// True when `days` is empty (every day) or any filter matches `day_of_week`.
+fn days_match(days: &[DayFilter], day_of_week: u32) -> bool {
+    days.is_empty() || days.iter().any(|d| d.matches(day_of_week))
+}
+
+fn hour_in_window(hour: u32, start_hour: u32, end_hour: u32) -> bool {
+    if start_hour <= end_hour {
+        hour >= start_hour && hour <= end_hour
+    } else {
+        // Wraps past midnight (e.g., 23 to 7)
+        hour >= start_hour || hour <= end_hour
+    }
+}
+
 /// Thermostat schedule entry — defines setpoints for a time period.
 ///
 /// Used for Case 640 (thermostat setback): different setpoints at different
@@ -126,6 +178,10 @@ pub struct ThermostatScheduleEntry {
     /// `heating_setpoint_end` does.
     #[serde(default)]
     pub cooling_setpoint_end: Option<f64>,
+    /// Optional day-of-week filter, e.g. `[weekday]` for a Monday–Friday
+    /// occupied window. Empty (the default) applies every day.
+    #[serde(default)]
+    pub days: Vec<DayFilter>,
 }
 
 impl ThermostatScheduleEntry {
@@ -148,15 +204,11 @@ impl ThermostatScheduleEntry {
     }
 
     /// Whether this entry is in force at `hour` (1-24) of day-of-year
-    /// `day_of_year` (1-365).
-    pub fn applies(&self, hour: u32, day_of_year: u32) -> bool {
-        let hour_ok = if self.start_hour <= self.end_hour {
-            hour >= self.start_hour && hour <= self.end_hour
-        } else {
-            // Wraps past midnight (e.g., 23 to 7)
-            hour >= self.start_hour || hour <= self.end_hour
-        };
-        if !hour_ok {
+    /// `day_of_year` (1-365) on `day_of_week` (1=Monday … 7=Sunday, 8=holiday).
+    pub fn applies(&self, hour: u32, day_of_year: u32, day_of_week: u32) -> bool {
+        if !hour_in_window(hour, self.start_hour, self.end_hour)
+            || !days_match(&self.days, day_of_week)
+        {
             return false;
         }
         match (
@@ -209,6 +261,9 @@ pub struct VentilationScheduleEntry {
     /// Only ventilate when outdoor temp < indoor temp (economizer logic)
     #[serde(default)]
     pub outdoor_temp_must_be_lower: Option<bool>,
+    /// Optional day-of-week filter. Empty (the default) applies every day.
+    #[serde(default)]
+    pub days: Vec<DayFilter>,
 }
 
 /// Interior solar distribution specification.
@@ -1023,8 +1078,8 @@ impl ZoneInput {
         Some(oa.supply_flow(self.design_people(), self.floor_area, self.volume))
     }
 
-    /// Get the active thermostat setpoints for a given hour (1-24) and
-    /// day-of-year (1-365).
+    /// Get the active thermostat setpoints for a given hour (1-24),
+    /// day-of-year (1-365) and day-of-week (1=Monday … 7=Sunday, 8=holiday).
     ///
     /// If a thermostat schedule is defined, returns the setpoints for the
     /// first matching period. Otherwise, returns the ideal_loads default
@@ -1041,7 +1096,7 @@ impl ZoneInput {
         day_of_week: u32,
         schedules: &crate::schedule::ScheduleManager,
     ) -> (f64, f64) {
-        let (heat, cool) = self.base_setpoints(hour, hour_fraction, day_of_year);
+        let (heat, cool) = self.base_setpoints(hour, hour_fraction, day_of_year, day_of_week);
         let read = |name: &Option<String>, base: f64| {
             name.as_deref()
                 .and_then(|n| schedules.value_doy(n, hour, day_of_week, day_of_year))
@@ -1053,12 +1108,18 @@ impl ZoneInput {
         )
     }
 
-    fn base_setpoints(&self, hour: u32, hour_fraction: f64, day_of_year: u32) -> (f64, f64) {
+    fn base_setpoints(
+        &self,
+        hour: u32,
+        hour_fraction: f64,
+        day_of_year: u32,
+        day_of_week: u32,
+    ) -> (f64, f64) {
         // Check thermostat schedule first
         if let Some(entry) = self
             .thermostat_schedule
             .iter()
-            .find(|e| e.applies(hour, day_of_year))
+            .find(|e| e.applies(hour, day_of_year, day_of_week))
         {
             return entry.setpoints_at(hour, hour_fraction);
         }
@@ -1079,18 +1140,16 @@ impl ZoneInput {
     pub fn scheduled_ventilation_flow(
         &self,
         hour: u32,
+        day_of_week: u32,
         zone_volume: f64,
         zone_temp: f64,
         outdoor_temp: f64,
     ) -> f64 {
         let mut total_flow = 0.0;
         for entry in &self.ventilation_schedule {
-            let in_range = if entry.start_hour <= entry.end_hour {
-                hour >= entry.start_hour && hour <= entry.end_hour
-            } else {
-                hour >= entry.start_hour || hour <= entry.end_hour
-            };
-            if !in_range {
+            if !hour_in_window(hour, entry.start_hour, entry.end_hour)
+                || !days_match(&entry.days, day_of_week)
+            {
                 continue;
             }
 
@@ -2323,6 +2382,7 @@ mod tests {
                 end_day: None,
                 heating_setpoint_end: None,
                 cooling_setpoint_end: None,
+                days: vec![],
             }],
             setpoint_schedules: (None, None),
             ventilation_schedule: vec![],
@@ -2374,6 +2434,7 @@ mod tests {
             end_day: None,
             heating_setpoint_end: Some(20.0),
             cooling_setpoint_end: None,
+            days: vec![],
         };
         let heat: Vec<f64> = (1..=4)
             .map(|k| entry.setpoints_at(8, k as f64 / 4.0).0)
@@ -2403,14 +2464,68 @@ mod tests {
             end_day: Some(12),
             heating_setpoint_end: None,
             cooling_setpoint_end: None,
+            days: vec![],
         };
         let doy = crate::schedule::day_of_year_from_md;
-        assert!(entry.applies(23, doy(7, 1))); // summer night
-        assert!(entry.applies(3, doy(4, 21))); // first day, early morning
-        assert!(!entry.applies(12, doy(7, 1))); // summer midday
-        assert!(!entry.applies(23, doy(4, 20))); // day before the window
-        assert!(!entry.applies(23, doy(10, 13))); // day after the window
-        assert!(!entry.applies(3, doy(1, 15))); // winter night
+        assert!(entry.applies(23, doy(7, 1), 1)); // summer night
+        assert!(entry.applies(3, doy(4, 21), 1)); // first day, early morning
+        assert!(!entry.applies(12, doy(7, 1), 1)); // summer midday
+        assert!(!entry.applies(23, doy(4, 20), 1)); // day before the window
+        assert!(!entry.applies(23, doy(10, 13), 1)); // day after the window
+        assert!(!entry.applies(3, doy(1, 15), 1)); // winter night
+    }
+
+    #[test]
+    fn test_thermostat_schedule_day_filter() {
+        // Occupied 7-18 on weekdays only; base setpoints are the setback.
+        let entry = ThermostatScheduleEntry {
+            start_hour: 7,
+            end_hour: 18,
+            heating_setpoint: 21.0,
+            cooling_setpoint: 24.0,
+            start_month: None,
+            start_day: None,
+            end_month: None,
+            end_day: None,
+            days: vec![DayFilter::Weekday],
+            heating_setpoint_end: None,
+            cooling_setpoint_end: None,
+        };
+        assert!(entry.applies(10, 1, 1)); // Monday
+        assert!(entry.applies(10, 1, 5)); // Friday
+        assert!(!entry.applies(10, 1, 6)); // Saturday
+        assert!(!entry.applies(10, 1, 7)); // Sunday
+        assert!(!entry.applies(10, 1, 8)); // holiday
+        assert!(!entry.applies(20, 1, 1)); // Monday evening
+
+        let any_day = ThermostatScheduleEntry {
+            days: vec![],
+            ..entry.clone()
+        };
+        assert!(any_day.applies(10, 1, 7));
+        assert!(any_day.applies(10, 1, 8));
+
+        let sat_and_holiday = ThermostatScheduleEntry {
+            days: vec![DayFilter::Saturday, DayFilter::Holiday],
+            ..entry
+        };
+        assert!(sat_and_holiday.applies(10, 1, 6));
+        assert!(sat_and_holiday.applies(10, 1, 8));
+        assert!(!sat_and_holiday.applies(10, 1, 7));
+    }
+
+    #[test]
+    fn test_day_filter_deserialize() {
+        let entry: ThermostatScheduleEntry = serde_yaml::from_str(
+            "start_hour: 7\nend_hour: 18\nheating_setpoint: 21\ncooling_setpoint: 24\ndays: [weekday, saturday]\n",
+        )
+        .unwrap();
+        assert_eq!(entry.days, vec![DayFilter::Weekday, DayFilter::Saturday]);
+        let entry: ThermostatScheduleEntry = serde_yaml::from_str(
+            "start_hour: 7\nend_hour: 18\nheating_setpoint: 21\ncooling_setpoint: 24\n",
+        )
+        .unwrap();
+        assert!(entry.days.is_empty());
     }
 
     #[test]
@@ -2433,6 +2548,7 @@ mod tests {
                 ach_rate: 13.12,
                 min_indoor_temp: None,
                 outdoor_temp_must_be_lower: None,
+                days: vec![],
             }],
             solar_distribution: None,
             exhaust_fan: None,
@@ -2456,12 +2572,12 @@ mod tests {
         };
 
         // During night ventilation period (unconditional — no temp conditions)
-        let flow = input.scheduled_ventilation_flow(22, 130.0, 30.0, 15.0);
+        let flow = input.scheduled_ventilation_flow(22, 1, 130.0, 30.0, 15.0);
         let expected = 13.12 * 130.0 / 3600.0;
         assert_relative_eq!(flow, expected, max_relative = 0.01);
 
         // During day (no ventilation)
-        let flow = input.scheduled_ventilation_flow(12, 130.0, 30.0, 15.0);
+        let flow = input.scheduled_ventilation_flow(12, 1, 130.0, 30.0, 15.0);
         assert_relative_eq!(flow, 0.0);
 
         // With temperature conditions: min_indoor_temp
@@ -2483,6 +2599,7 @@ mod tests {
                 ach_rate: 13.12,
                 min_indoor_temp: Some(27.0),
                 outdoor_temp_must_be_lower: Some(true),
+                days: vec![],
             }],
             solar_distribution: None,
             exhaust_fan: None,
@@ -2506,15 +2623,15 @@ mod tests {
         };
 
         // Zone hot enough, outdoor cooler → ventilate
-        let flow = input2.scheduled_ventilation_flow(22, 130.0, 30.0, 15.0);
+        let flow = input2.scheduled_ventilation_flow(22, 1, 130.0, 30.0, 15.0);
         assert_relative_eq!(flow, expected, max_relative = 0.01);
 
         // Zone too cool → no ventilation
-        let flow = input2.scheduled_ventilation_flow(22, 130.0, 20.0, 15.0);
+        let flow = input2.scheduled_ventilation_flow(22, 1, 130.0, 20.0, 15.0);
         assert_relative_eq!(flow, 0.0);
 
         // Outdoor warmer than zone → no ventilation
-        let flow = input2.scheduled_ventilation_flow(22, 130.0, 30.0, 32.0);
+        let flow = input2.scheduled_ventilation_flow(22, 1, 130.0, 30.0, 32.0);
         assert_relative_eq!(flow, 0.0);
     }
 
