@@ -73,7 +73,7 @@ holds; later chapters name the crate and file of every model.
 | `openbse-controls` | Thermostats, setpoint controllers and the sensor/actuator state. |
 | `openbse-airloop` | Per-system control-signal builders (PSZ, CRAC, CRAH, DOAS, FCU, VAV, dual duct). |
 | `openbse-cosim` | Co-simulation with external processes over a JSON protocol. |
-| `openbse-io` | YAML input and validation, output writing, design-day sizing (`sizing.rs`), plant connections and sizing (`plant.rs`), parametric runs. |
+| `openbse-io` | YAML input and validation, output writing, design-day sizing (`sizing.rs`), plant connections and sizing (`plant.rs`), parametric runs, uncertainty analysis designs and statistics (`uncertainty.rs`). |
 | `openbse-cli` | The simulation driver (`main.rs`): the timestep loop, HVAC–zone coupling and loop simulation; run-time conservation checks (`run_checks.rs`). |
 
 : Workspace crates. {#tbl-crates}

@@ -39,6 +39,11 @@ fn load_schema() -> Value {
 /// tagged enum variants) and apply `<<` merge keys, recursively.
 fn normalize(v: &Value) -> Value {
     match v {
+        // An `!uncertain` range stands in for its base value, which is what
+        // the schema describes at that key (UncertainValue documents the tag).
+        Value::Tagged(t) if t.tag == openbse_io::uncertainty::TAG => {
+            normalize(t.value.get("value").unwrap_or(&Value::Null))
+        }
         Value::Tagged(t) => {
             let mut m = Mapping::new();
             let tag = t.tag.to_string();
@@ -496,7 +501,7 @@ fn schema_describes_all_example_models() {
         sources.push((rel, text));
     }
     for (rel, text) in &sources {
-        let model = match serde_yaml::from_str::<ModelInput>(text) {
+        let model = match openbse_io::input::parse_model_yaml(text) {
             Ok(m) => m,
             Err(e) if rel.starts_with('<') => panic!("{rel} must parse as ModelInput: {e}"),
             Err(_) => continue,

@@ -23,6 +23,7 @@ OpenBSE (**Open Building Simulation Engine**) is a modern, open-source building 
   - [Zones](#zones)
   - [Surfaces](#surfaces)
   - [Parametric Runs](#parametric-runs)
+  - [Uncertainty Analysis](#uncertainty-analysis)
 - [Output](#output)
   - [Spatial Comfort Grid](#spatial-comfort-grid)
 - [Diagnostics (`.err` file)](#diagnostics-err-file)
@@ -1282,32 +1283,19 @@ parametrics:
 ```
 
 Each run can optionally override:
-- **Component parameters** using `"Component Name.parameter_name": value` — the component name matches any named object in the model (zones, thermostats, materials, fans, coils, boilers, chillers, pumps, etc.) and the field name matches a numeric field on that component.
+- **Component parameters** using `"Component Name.field_name": value`. The component is the object whose `name:` is `Component Name`, wherever it sits in the model: a zone, material, construction, schedule, people or lights entry, any air- or plant-loop component, a terminal, a water heater and so on. A top-level section such as `simulation` can be named the same way (`"simulation.timesteps_per_hour": 4`).
 - **Weather file** using `weather_file: "path/to/file.epw"` — replaces the weather data for this run only.
 
-#### Supported Override Targets
+#### Override Targets
 
-Any named component with a numeric field can be overridden. Common examples:
+Any numeric field of a named object can be overridden, including fields the model's YAML leaves at their default. The override edits the model before it is read, so the same checks apply as to the file itself:
 
-| Component Type | Example Fields |
-|---|---|
-| Zone | `volume`, `floor_area` |
-| Thermostat | `heating_setpoint`, `cooling_setpoint`, `unoccupied_heating_setpoint` |
-| Material | `conductivity`, `density`, `specific_heat` |
-| Window Construction | `u_factor`, `shgc` |
-| Simple Construction | `u_factor`, `thickness`, `thermal_capacity` |
-| Fan | `pressure_rise`, `motor_efficiency`, `impeller_efficiency`, `design_flow_rate` |
-| Heating Coil | `capacity`, `efficiency`, `cop`, `setpoint` |
-| Cooling Coil | `capacity`, `cop`, `shr`, `setpoint` |
-| Boiler | `capacity`, `efficiency`, `design_outlet_temp` |
-| Chiller | `capacity`, `cop`, `chw_setpoint` |
-| Pump | `design_flow_rate`, `design_head`, `motor_efficiency` |
-| Heat Recovery | `sensible_effectiveness`, `latent_effectiveness` |
-| People | `count`, `people_per_area`, `activity_level`, `radiant_fraction` |
-| Lights | `power`, `watts_per_area`, `radiant_fraction` |
-| Equipment Gains | `power`, `watts_per_area`, `radiant_fraction` |
-| Water Heater | `capacity`, `efficiency`, `setpoint`, `tank_volume` |
-| Exterior Equipment | `power` |
+- A misspelt field (`"Boiler-1.efficency"`) stops the run with the unknown-key error a misspelt key in the file gives.
+- A component name that matches nothing is an error.
+- A name shared by two objects (say a zone and a thermostat both called `Office`) picks the object that already writes the field; if that doesn't settle it, the run stops and lists the matches.
+- A field that holds a list or a map, not a number, is an error.
+
+`power_per_area` (lights, equipment) and `setpoint_temperature` (water heater) are accepted for `watts_per_area` and `setpoint`.
 
 #### Sweeps
 
@@ -1374,6 +1362,90 @@ simulation:
 ```
 
 When omitted or set to `true`, parametric runs execute normally. This is useful for quick base-model checks during development, or for the Workbench to toggle between single and batch modes.
+
+### Uncertainty Analysis
+
+Mark any number in the model as uncertain where it is written, with a range around it. The number entered (`value`) stays the base assumption:
+
+```yaml
+simple_constructions:
+  - name: Heavy Wall
+    u_factor: !uncertain { value: 0.5, min: 0.35, max: 0.8 }
+
+infiltration:
+  - name: Office Infiltration
+    zones: [Office]
+    design_flow_rate: !uncertain { value: 0.03, min: 0.01, max: 0.08, distribution: triangular }
+
+thermostats:
+  - name: Office Thermostat
+    zones: [Office]
+    heating_setpoint: !uncertain { value: 21.0, min: 20.0, max: 22.0, name: Heating setpoint }
+
+uncertainty:            # optional settings; command-line flags override them
+  mode: lhs             # oat (default) | factorial | lhs
+  samples: 200          # lhs: sample count, or `unlimited` to run until Ctrl-C
+  seed: 42              # lhs: the same seed gives the same runs (default 1)
+```
+
+A plain run ignores the ranges: `openbse model.yaml` runs the base case, exactly as the same file with plain numbers would. The analysis has its own command:
+
+```bash
+openbse uncertainty model.yaml
+```
+
+```bash
+openbse uncertainty model.yaml --mode lhs --samples 100 --seed 7
+```
+
+```bash
+openbse uncertainty model.yaml --mode lhs --samples unlimited
+```
+
+| Tag key | Meaning |
+|---|---|
+| `value` | Base value: what a plain run uses. Required. |
+| `min`, `max` | The range the analysis tries. Required; `min < max` and `min ≤ value ≤ max`. |
+| `distribution` | `uniform` (default) between min and max, or `triangular`, peaking at `value`. Used by `lhs`. |
+| `name` | Column name in the results. Default: the nearest named object and the field, e.g. `Heavy Wall.u_factor` or `Wall.layers[1].thickness`. |
+| `integer` | `true` rounds samples to whole numbers, for fields that only take whole numbers. |
+
+Any number can be uncertain, including numbers inside lists (a construction layer's `thickness`, a schedule value) and `autosize`-able fields given a number. A tag inside `parametrics:` or `uncertainty:` is an error, and so is a tag with a key it doesn't know: an analysis never silently drops an input.
+
+#### Run Modes
+
+Every mode starts with the base case as run 0.
+
+| Mode | Runs | What it gives |
+|---|---|---|
+| `oat` (default) | 2n + 1 | One-at-a-time screening: each input at its min and at its max, the others at base. Inputs are ranked by swing, `y(max) − y(min)`. |
+| `factorial` | 3ⁿ | Every combination of min, base and max. Inputs are ranked by main effect: the mean result at max minus the mean at min. Refused above `max_runs` (default 500); use `lhs` instead. |
+| `lhs` | N + 1 | Latin hypercube sampling: each input's range is cut into N equal-probability bins and each bin is sampled once. Statistics describe the spread of results; inputs are ranked by Spearman rank correlation. |
+
+`--samples unlimited` runs Latin hypercube blocks (`block_size`, default 20) until you press Ctrl-C. Ctrl-C stops any analysis after the current run; press it again to stop at once. Every finished run is kept either way.
+
+| Setting / flag | Default | |
+|---|---|---|
+| `mode` / `--mode` | `oat` | `oat`, `factorial` or `lhs` |
+| `samples` / `--samples` | 10 per input, at least 20 | `lhs` sample count, or `unlimited` |
+| `seed` / `--seed` | 1 | `lhs` random seed |
+| `max_runs` / `--max-runs` | 500 | upper limit for `factorial` |
+| `block_size` / `--block-size` | 20 | samples per block with `unlimited` |
+| `hourly_csv` / `--hourly` | false | also write each run's hourly CSV |
+
+`-w` and `-o` work as for a plain run. An analysis ignores the `parametrics:` section.
+
+#### Results
+
+Beside the results CSV path (`-o`), as for a plain run:
+
+- **`<stem>_uncertainty_runs.csv`**: one row per run, with its sampled inputs, every annual end use and fuel total [kWh], and unmet heating, cooling and total hours. A row is added as each run finishes. A run that fails is recorded with `failed: <reason>` and the analysis goes on.
+- **`<stem>_uncertainty_summary.csv`**: the design (mode, seed, inputs and ranges, runs finished, status), then for each output that is non-zero in some run its base value, min, max, mean, standard deviation and 5th / 25th / 50th / 75th / 95th percentiles, then the input rankings for each output. It is rewritten after every run.
+- **`<stem>_uncertainty/run_NNNN.csv`**: each run's hourly results, only with `hourly_csv: true` or `--hourly`.
+
+For `lhs` the statistics are over the samples, and the base case is listed separately. For `oat` and `factorial` they describe the design points, which are not probabilities. The Engineering Reference (Simulation framework, Uncertainty and sensitivity analysis) gives the formulas and limitations.
+
+In the Workbench, the **±** button beside any number marks it uncertain, and the **Uncertainty** tab lists the uncertain inputs, runs the analysis and shows its statistics and rankings.
 
 ### Performance Curves
 
@@ -1861,6 +1933,7 @@ Example models in the `examples/` directory demonstrate different system types a
 | [`doe_retail_standalone.yaml`](../../examples/doe_retail_standalone.yaml) | The DOE 90.1-2019 Retail Standalone prototype (Denver), transcribed from the E+ IDF by `prototype_tests/retail_standalone/retail_from_idf.py`: two-speed packaged units with night cycle, thermostat setpoint schedules, F-factor floors, a gas unit heater, a stand-alone water heater and exterior lights. Comparison with E+ in `prototype_tests/retail_standalone/COMPARISON_NOTES.md`. |
 | [`multi_year_parametric.yaml`](../../examples/multi_year_parametric.yaml) | Multi-year parametric runs with weather file and parameter overrides. |
 | [`parametric_sweep.yaml`](../../examples/parametric_sweep.yaml) | Parametric sweep analysis — explicit runs with overrides plus auto-generated sweep runs. |
+| [`uncertainty_analysis.yaml`](../../examples/uncertainty_analysis.yaml) | Uncertainty and sensitivity analysis: six `!uncertain` inputs (envelope, infiltration, setpoint, fan, lighting) and an `uncertainty:` block. Run with `openbse uncertainty`. |
 | [`1zone_uncontrolled.yaml`](../../examples/1zone_uncontrolled.yaml) | Single-zone free-floating model — no HVAC, just building envelope. |
 | [`comfort_perimeter_office.yaml`](../../examples/comfort_perimeter_office.yaml) | Corner perimeter office with south and west glazing and a `comfort_grid` block: per-point MRT, sun patches and annual comfort statistics for the Workbench's Comfort tab. |
 

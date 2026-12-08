@@ -851,6 +851,54 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-shrink: 0;
 }
 
+/* ===== Uncertain Ranges ===== */
+
+.btn-uncertain {
+  flex-shrink: 0;
+  min-width: 22px;
+  padding: 1px 6px;
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--text-muted);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.btn-uncertain:hover,
+.btn-uncertain.active {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.uncertain-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border: 1px dashed var(--accent);
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+}
+
+.uncertain-part {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.uncertain-part .field-number {
+  width: 80px;
+}
+
+.uncertain-dist {
+  width: auto;
+}
+
 /* ===== Class Browser Search ===== */
 
 .class-search {
@@ -3203,4 +3251,88 @@ input[type="number"]::-webkit-outer-spin-button {
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 2px 4px;
+}
+
+/* ===== Uncertainty View ===== */
+
+.uncertainty-view {
+  flex: 1;
+  overflow: auto;
+  padding: 16px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.uncertainty-section h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.uncertainty-section h4 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.uncertainty-table {
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.uncertainty-table th,
+.uncertainty-table td {
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.uncertainty-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.uncertainty-table .field-number {
+  width: 90px;
+}
+
+.uncertainty-results td.num,
+.uncertainty-results th.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.uncertainty-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+}
+
+.uncertainty-settings label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uncertainty-settings .field-number {
+  width: 90px;
+}
+
+.uncertainty-run {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.uncertainty-log {
+  margin: 8px 0 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  background: var(--bg-tertiary);
+  border-radius: 4px;
 }

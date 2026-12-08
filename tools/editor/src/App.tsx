@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -11,6 +11,7 @@ import { NetworkView } from "./components/NetworkView";
 import { ParametricView } from "./components/ParametricView";
 import { EnergyView } from "./components/EnergyView";
 import { ComfortView } from "./components/ComfortView";
+import { UncertaintyView } from "./components/UncertaintyView";
 import { HelpDialog } from "./components/HelpDialog";
 import { parseSchema } from "./lib/schema";
 import type { ClassInfo } from "./lib/schema";
@@ -18,11 +19,12 @@ import type { ParsedCsv } from "./lib/csv";
 import { parseCsv } from "./lib/csv";
 import { loadSettings, saveSettings, type UnitSystem } from "./lib/units";
 import { parseModel, serializeModel, type Model } from "./lib/yaml-doc";
+import { baseModel } from "./lib/uncertain";
 import logoSvg from "./assets/logo.svg";
 import "./App.css";
 
 
-type ViewMode = "edit" | "network" | "charts" | "parametric" | "energy" | "comfort";
+type ViewMode = "edit" | "network" | "charts" | "parametric" | "uncertainty" | "energy" | "comfort";
 
 function yieldToUI(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -123,6 +125,12 @@ function App() {
     },
     []
   );
+  const replaceModel = useCallback((next: Model) => {
+    setModel(next);
+    setDirty(true);
+  }, []);
+  // Views that only read numbers see uncertain inputs at their base values.
+  const modelAtBase = useMemo(() => baseModel(model), [model]);
 
   // ===== File I/O =====
 
@@ -456,6 +464,9 @@ function App() {
             onClick={() => setViewMode("charts")}>&#9776; Charts</button>
           <button className={`view-tab ${viewMode === "parametric" ? "active" : ""}`}
             onClick={() => setViewMode("parametric")}>&#8644; Parametric</button>
+          <button className={`view-tab ${viewMode === "uncertainty" ? "active" : ""}`}
+            onClick={() => setViewMode("uncertainty")}
+            title="Uncertain inputs and uncertainty / sensitivity analysis">&#177; Uncertainty</button>
           <button className={`view-tab ${viewMode === "energy" ? "active" : ""}`}
             onClick={() => setViewMode("energy")}>&#9889; Energy</button>
           <button className={`view-tab ${viewMode === "comfort" ? "active" : ""}`}
@@ -579,7 +590,7 @@ function App() {
         </>
       ) : viewMode === "network" ? (
         <NetworkView
-          model={model}
+          model={modelAtBase}
           parsedCsv={activeParsed}
           selectedVarIndices={selectedVarIndices}
           onToggleVariable={toggleVariable}
@@ -598,6 +609,14 @@ function App() {
           unitSystem={unitSystem}
           loadAndParseCsv={loadAndParseCsv}
           setCases={setResultsCases}
+        />
+      ) : viewMode === "uncertainty" ? (
+        <UncertaintyView
+          model={model}
+          modelPath={filePath}
+          dirty={dirty}
+          onSave={handleSave}
+          onModelChange={replaceModel}
         />
       ) : viewMode === "comfort" ? (
         <ComfortView modelPath={filePath} reloadKey={resultsCases} unitSystem={unitSystem} />

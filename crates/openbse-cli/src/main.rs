@@ -5,11 +5,12 @@
 mod autosize_check;
 mod run_checks;
 mod sizing_checks;
+mod uncertainty_cli;
 mod unitary;
 mod warmup;
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use log::{info, warn};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -28,12 +29,10 @@ use openbse_core::simulation::{ControlSignals, SimulationConfig, TimestepResult}
 use openbse_core::types::{DayType, TimeStep};
 use openbse_envelope::schedule::ScheduleManager;
 use openbse_io::input::{
-    build_controllers, build_envelope, build_graph_with_base, parse_model_yaml,
-    resolve_thermostats, AirLoopSystemType,
+    build_controllers, build_envelope, build_graph_with_base, parse_model_tree, parse_model_value,
+    parse_model_yaml, resolve_thermostats, AirLoopSystemType,
 };
-use openbse_io::output::{
-    write_csv, write_parametric_results, OutputSnapshot, OutputWriter, SummaryReport,
-};
+use openbse_io::output::{write_csv, OutputSnapshot, OutputWriter, SummaryReport};
 use openbse_io::parametric::{apply_overrides, expand_sweeps};
 use openbse_weather::read_weather_file;
 
@@ -41,6 +40,25 @@ use openbse_weather::read_weather_file;
 #[command(name = "openbse")]
 #[command(about = "Open Building Simulation Engine", long_about = None)]
 #[command(version)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    #[command(flatten)]
+    run: Option<Args>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Uncertainty and sensitivity analysis over the model's `!uncertain` inputs.
+    ///
+    /// Settings come from the model's `uncertainty:` section; these flags
+    /// override them. Ctrl-C stops after the current run (twice: at once); every
+    /// finished run is kept.
+    Uncertainty(UncertaintyArgs),
+}
+
+#[derive(clap::Args, Debug, Clone)]
 struct Args {
     /// Path to the input YAML file
     #[arg(value_name = "INPUT")]
@@ -58,6 +76,37 @@ struct Args {
     /// Enable verbose logging
     #[arg(short, long)]
     verbose: bool,
+}
+
+#[derive(clap::Args, Debug, Clone)]
+pub(crate) struct UncertaintyArgs {
+    #[command(flatten)]
+    common: Args,
+
+    /// Run design: oat (one-at-a-time, 2n+1 runs), factorial (3^n runs) or lhs
+    /// (Latin hypercube)
+    #[arg(long)]
+    pub mode: Option<openbse_io::uncertainty::Mode>,
+
+    /// Latin hypercube samples, or `unlimited` to run until Ctrl-C
+    #[arg(long)]
+    pub samples: Option<openbse_io::uncertainty::Samples>,
+
+    /// Random seed for lhs (the same seed gives the same runs)
+    #[arg(long)]
+    pub seed: Option<u64>,
+
+    /// Refuse a full factorial above this many runs (default 500)
+    #[arg(long)]
+    pub max_runs: Option<usize>,
+
+    /// Runs per Latin hypercube block with `--samples unlimited` (default 20)
+    #[arg(long)]
+    pub block_size: Option<usize>,
+
+    /// Also write each run's hourly results CSV
+    #[arg(long)]
+    pub hourly: bool,
 }
 
 /// Add convective sensible and latent gains [W] per zone to the zone balance.
@@ -1406,7 +1455,15 @@ fn evaluate_blind_control(
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let cli = Cli::parse();
+    let (args, analysis) = match cli.command {
+        Some(Command::Uncertainty(u)) => (u.common.clone(), Some(u)),
+        None => (
+            cli.run
+                .expect("clap requires INPUT when no subcommand is given"),
+            None,
+        ),
+    };
 
     // Initialize logger
     let log_level = if args.verbose { "debug" } else { "info" };
@@ -1443,7 +1500,6 @@ fn main() -> Result<()> {
     info!("Reading input file: {}", args.input.display());
 
     // ── 1. Load and parse the model ─────────────────────────────────────────
-    // Read the YAML once into a string — needed for re-parsing during parametric runs.
     let yaml_contents = std::fs::read_to_string(&args.input)
         .with_context(|| format!("Failed to read {}", args.input.display()))?;
     let mut model = parse_model_yaml(&yaml_contents)
@@ -1456,2786 +1512,2785 @@ fn main() -> Result<()> {
         model.zone_groups.len()
     );
 
-    // ── 1a. Detect and expand parametric runs ─────────────────────────────
-    // Build the list of parametric runs. If none defined, we'll run once with
-    // the base model (single_run_mode = true).
-    let single_run_mode;
-    let parametric_runs: Vec<openbse_io::input::ParametricRun>;
+    let ctx = RunContext {
+        input: &args.input,
+        weather: args.weather.as_deref(),
+        output_path: &output_path,
+        output_dir: &output_dir,
+        input_stem: &input_stem,
+    };
 
+    // ── 1a. Uncertainty analysis (`openbse uncertainty`) ──────────────────
+    if let Some(analysis) = analysis {
+        if model.parametrics.is_some() {
+            warn!("Uncertainty analysis ignores the `parametrics:` section");
+        }
+        let settings = model.uncertainty.clone().unwrap_or_default();
+        return uncertainty_cli::run(&ctx, &yaml_contents, settings, &analysis);
+    }
+    if crate::uncertainty_cli::count_uncertain(&yaml_contents) > 0 {
+        info!(
+            "The model has uncertain inputs; this run uses their base values. \
+             Run `openbse uncertainty {}` to analyse them.",
+            args.input.display()
+        );
+    }
+
+    // ── 1b. Parametric runs, or the base model once ───────────────────────
+    let mut parametric_runs: Vec<openbse_io::input::ParametricRun> = Vec::new();
     if model.simulation.run_parametrics {
         if let Some(ref mut parametric) = model.parametrics {
-            // Expand any sweep definitions into explicit runs
             expand_sweeps(parametric).with_context(|| "Failed to expand parametric sweeps")?;
-
-            if parametric.runs.is_empty() {
-                single_run_mode = true;
-                parametric_runs = Vec::new();
-            } else {
-                single_run_mode = false;
-                parametric_runs = std::mem::take(&mut parametric.runs);
-                info!("Parametric mode: {} runs defined", parametric_runs.len());
-            }
-        } else {
-            single_run_mode = true;
-            parametric_runs = Vec::new();
+            parametric_runs = std::mem::take(&mut parametric.runs);
         }
+    } else if model.parametrics.is_some() {
+        info!("Parametric runs defined but run_parametrics: false — running base model only");
+    }
+
+    if parametric_runs.is_empty() {
+        simulate_model(&ctx, true, model)?;
     } else {
-        if model.parametrics.is_some() {
-            info!("Parametric runs defined but run_parametrics: false — running base model only");
-        }
-        single_run_mode = true;
-        parametric_runs = Vec::new();
-    };
-
-    // For parametric mode, we collect (run_name, results) for all runs.
-    let mut all_parametric_results: Vec<(String, Vec<TimestepResult>)> = Vec::new();
-
-    // Build the iteration list: either one run (base model) or N parametric runs.
-    // In single-run mode, we still use `run_count = 1` but skip re-parsing.
-    let run_count = if single_run_mode {
-        1
-    } else {
-        parametric_runs.len()
-    };
-
-    // Drop the initial model — we'll re-parse from `yaml_contents` for each run.
-    // This avoids needing Clone on ModelInput while keeping the loop uniform.
-    drop(model);
-
-    #[allow(clippy::needless_range_loop)]
-    for run_idx in 0..run_count {
-        let run_name: String;
-        let mut model: openbse_io::input::ModelInput;
-
-        if single_run_mode {
-            run_name = "base".to_string();
-            model = parse_model_yaml(&yaml_contents).with_context(|| "Failed to re-parse model")?;
-        } else {
-            let run = &parametric_runs[run_idx];
-            run_name = run.name.clone();
-            info!("Parametric run {}/{}: {}", run_idx + 1, run_count, run.name);
-
-            model = parse_model_yaml(&yaml_contents)
-                .with_context(|| format!("Failed to re-parse model for run '{}'", run.name))?;
-
-            // Apply weather file override
+        info!("Parametric mode: {} runs defined", parametric_runs.len());
+        drop(model);
+        let (base_tree, _) = parse_model_tree(&yaml_contents)
+            .with_context(|| format!("Failed to parse model from {}", args.input.display()))?;
+        for (i, run) in parametric_runs.iter().enumerate() {
+            info!(
+                "Parametric run {}/{}: {}",
+                i + 1,
+                parametric_runs.len(),
+                run.name
+            );
+            let mut tree = base_tree.clone();
+            apply_overrides(&mut tree, &run.overrides)
+                .with_context(|| format!("Failed to apply overrides for run '{}'", run.name))?;
+            let mut run_model = parse_model_value(tree)
+                .with_context(|| format!("Failed to build the model for run '{}'", run.name))?;
             if let Some(ref wf) = run.weather_file {
-                model.weather_files = vec![wf.clone()];
+                run_model.weather_files = vec![wf.clone()];
             }
+            // TODO: implement section replacement (Level 2) for `run.includes`.
 
-            // Apply scalar overrides
-            if !run.overrides.is_empty() {
-                apply_overrides(&mut model, &run.overrides)
-                    .with_context(|| format!("Failed to apply overrides for run '{}'", run.name))?;
-            }
-
-            // TODO: implement section replacement (Level 2)
-            // for include in &run.includes {
-            //     apply_section_override(&mut model, include)?;
-            // }
-        }
-
-        // ── 1a'. Fill lighting and constructions from a code or standard ──────
-        // After parametric overrides, so a run can change the climate zone or
-        // method; before validation, so the filled model is what is checked.
-        let standards_report = openbse_io::standards::apply_standards(&mut model)
-            .with_context(|| "Failed to apply the model's standard")?;
-        if let Some(r) = &standards_report {
-            info!(
-                "Standard {}: {} value(s) applied, {} explicit input(s) kept",
-                r.header,
-                r.applied.len(),
-                r.kept_explicit.len()
-            );
-            for n in &r.notes {
-                info!("  {n}");
+            // One hourly CSV per run, written as it finishes and then dropped,
+            // so memory doesn't grow with the number of runs.
+            let output = simulate_model(&ctx, false, run_model)?;
+            let run_csv = output_dir.join(format!("{}_{}_results.csv", input_stem, run.name));
+            if output.results.is_empty() {
+                warn!("Run '{}' produced no results", run.name);
+            } else {
+                write_csv(&output.results, &run_csv).with_context(|| {
+                    format!("Failed to write run results to {}", run_csv.display())
+                })?;
+                info!(
+                    "Run '{}' results written to: {}",
+                    run.name,
+                    run_csv.display()
+                );
             }
         }
+    }
 
-        // ── 1b. Validate model cross-references ────────────────────────────────
-        let mut validation = openbse_io::validate_model(&model);
+    info!("OpenBSE finished");
+    Ok(())
+}
 
-        // Write .err file (always, even if no errors — matches E+ behavior)
-        let err_path = output_dir.join(format!("{}.err", input_stem));
-        if let Err(e) = std::fs::write(&err_path, validation.to_err_file()) {
-            warn!("Could not write error file {}: {}", err_path.display(), e);
-        }
+/// Paths and names shared by every run of one invocation.
+pub(crate) struct RunContext<'a> {
+    pub input: &'a Path,
+    pub weather: Option<&'a Path>,
+    /// Hourly results CSV of a single run.
+    pub output_path: &'a Path,
+    pub output_dir: &'a Path,
+    pub input_stem: &'a str,
+}
 
-        // Log all diagnostics to console
-        for diag in &validation.diagnostics {
-            match diag.severity {
-                openbse_io::DiagSeverity::Warning => warn!("{}", diag.message),
-                openbse_io::DiagSeverity::Severe => log::error!("{}", diag.message),
-            }
-        }
+/// What one simulation leaves for its caller.
+pub(crate) struct RunOutput {
+    pub results: Vec<TimestepResult>,
+    pub summary: Option<SummaryReport>,
+}
 
-        // Abort if there are severe errors
-        if validation.error_count() > 0 {
-            anyhow::bail!(
-                "Model validation failed: {} severe error(s), {} warning(s). See {}",
-                validation.error_count(),
-                validation.warning_count(),
-                err_path.display()
-            );
-        }
-        if validation.warning_count() > 0 {
-            warn!(
-                "{} validation warning(s) — see {}",
-                validation.warning_count(),
-                err_path.display()
-            );
-        }
+/// Simulate one model: standards, validation, sizing, the annual run and, in
+/// single-run mode, the result files. Parametric and uncertainty runs write
+/// their own result files from the returned output.
+pub(crate) fn simulate_model(
+    ctx: &RunContext,
+    single_run_mode: bool,
+    mut model: openbse_io::input::ModelInput,
+) -> Result<RunOutput> {
+    let output_dir: &Path = ctx.output_dir;
+    let input_stem: &str = ctx.input_stem;
 
-        // ── 2. Load weather data ────────────────────────────────────────────────
-        // CLI -w flag overrides weather_files in YAML; YAML is the fallback.
-        let weather_path = if let Some(ref wp) = args.weather {
-            wp.clone()
-        } else if !model.weather_files.is_empty() {
-            resolve_path(&args.input, &model.weather_files[0])
-        } else {
-            anyhow::bail!(
-                "No weather file specified. Use -w <file.epw> or set weather_files in the YAML."
-            );
-        };
-        info!("Loading weather file: {}", weather_path.display());
-
-        let weather_data = read_weather_file(&weather_path)
-            .with_context(|| format!("Failed to read weather file {}", weather_path.display()))?;
-
+    // ── 1a'. Fill lighting and constructions from a code or standard ──────
+    // After parametric overrides, so a run can change the climate zone or
+    // method; before validation, so the filled model is what is checked.
+    let standards_report = openbse_io::standards::apply_standards(&mut model)
+        .with_context(|| "Failed to apply the model's standard")?;
+    if let Some(r) = &standards_report {
         info!(
-            "Weather loaded: {}, lat={:.2}, lon={:.2}, {} hourly records",
-            weather_data.location.city,
-            weather_data.location.latitude,
-            weather_data.location.longitude,
-            weather_data.hours.len()
+            "Standard {}: {} value(s) applied, {} explicit input(s) kept",
+            r.header,
+            r.applied.len(),
+            r.kept_explicit.len()
+        );
+        for n in &r.notes {
+            info!("  {n}");
+        }
+    }
+
+    // ── 1b. Validate model cross-references ────────────────────────────────
+    let mut validation = openbse_io::validate_model(&model);
+
+    // Write .err file (always, even if no errors — matches E+ behavior)
+    let err_path = output_dir.join(format!("{}.err", input_stem));
+    if let Err(e) = std::fs::write(&err_path, validation.to_err_file()) {
+        warn!("Could not write error file {}: {}", err_path.display(), e);
+    }
+
+    // Log all diagnostics to console
+    for diag in &validation.diagnostics {
+        match diag.severity {
+            openbse_io::DiagSeverity::Warning => warn!("{}", diag.message),
+            openbse_io::DiagSeverity::Severe => log::error!("{}", diag.message),
+        }
+    }
+
+    // Abort if there are severe errors
+    if validation.error_count() > 0 {
+        anyhow::bail!(
+            "Model validation failed: {} severe error(s), {} warning(s). See {}",
+            validation.error_count(),
+            validation.warning_count(),
+            err_path.display()
+        );
+    }
+    if validation.warning_count() > 0 {
+        warn!(
+            "{} validation warning(s) — see {}",
+            validation.warning_count(),
+            err_path.display()
+        );
+    }
+
+    // ── 2. Load weather data ────────────────────────────────────────────────
+    // CLI -w flag overrides weather_files in YAML; YAML is the fallback.
+    let weather_path = if let Some(wp) = ctx.weather {
+        wp.to_path_buf()
+    } else if !model.weather_files.is_empty() {
+        resolve_path(ctx.input, &model.weather_files[0])
+    } else {
+        anyhow::bail!(
+            "No weather file specified. Use -w <file.epw> or set weather_files in the YAML."
+        );
+    };
+    info!("Loading weather file: {}", weather_path.display());
+
+    let weather_data = read_weather_file(&weather_path)
+        .with_context(|| format!("Failed to read weather file {}", weather_path.display()))?;
+
+    info!(
+        "Weather loaded: {}, lat={:.2}, lon={:.2}, {} hourly records",
+        weather_data.location.city,
+        weather_data.location.latitude,
+        weather_data.location.longitude,
+        weather_data.hours.len()
+    );
+
+    // ── 3. Build simulation components ──────────────────────────────────────
+    let model_dir = ctx.input.parent();
+    let mut graph =
+        build_graph_with_base(&model, model_dir).context("Failed to build simulation graph")?;
+    info!("Graph built: {} components", graph.component_count());
+
+    let mut controllers = build_controllers(&model);
+    info!("Controllers built: {} controllers", controllers.len());
+
+    // First and last day of year of daylight saving, both inclusive.
+    let mut daylight_saving_days: Option<(u32, u32)> = None;
+    let mut envelope = build_envelope(
+        &model,
+        weather_data.location.latitude,
+        weather_data.location.longitude,
+        weather_data.location.time_zone,
+        weather_data.location.elevation,
+    );
+
+    // Set up ground temperature model for surfaces with `boundary: ground`.
+    //
+    // EnergyPlus uses `Site:GroundTemperature:BuildingSurface` for these surfaces.
+    // When that object is absent (as in DOE prototype buildings), E+ defaults to
+    // 18°C for all months. This is NOT the same as the EPW ground temps or
+    // FCfactorMethod temps, which serve different purposes.
+    //
+    // Priority:
+    //   1. YAML-specified `ground_surface_temperatures` (12 monthly values)
+    //   2. Default: 18°C constant (matches E+ BuildingSurface default)
+    if let Some(ref mut env) = envelope {
+        let mut ground_temp =
+            openbse_envelope::GroundTempModel::from_weather_hours(&weather_data.hours);
+
+        // YAML-specified ground surface temperatures (or E+ default of 18°C);
+        // validation has checked there are twelve.
+        let gt_monthly = &model.simulation.ground_surface_temperatures;
+        let mut temps = [0.0_f64; 12];
+        temps.copy_from_slice(gt_monthly);
+        ground_temp.monthly_temps = Some(temps);
+        info!(
+            "Ground temp: using YAML monthly temps (Jan={:.1}°C, Jul={:.1}°C, mean={:.1}°C)",
+            temps[0],
+            temps[6],
+            temps.iter().sum::<f64>() / 12.0,
         );
 
-        // ── 3. Build simulation components ──────────────────────────────────────
-        let model_dir = args.input.parent();
-        let mut graph =
-            build_graph_with_base(&model, model_dir).context("Failed to build simulation graph")?;
-        info!("Graph built: {} components", graph.component_count());
-
-        let mut controllers = build_controllers(&model);
-        info!("Controllers built: {} controllers", controllers.len());
-
-        // First and last day of year of daylight saving, both inclusive.
-        let mut daylight_saving_days: Option<(u32, u32)> = None;
-        let mut envelope = build_envelope(
-            &model,
-            weather_data.location.latitude,
-            weather_data.location.longitude,
-            weather_data.location.time_zone,
-            weather_data.location.elevation,
+        env.ground_temp_model = Some(ground_temp);
+        env.jan1_dow = weather_data.start_day_of_week;
+        env.leap_year = weather_data.leap_year;
+        // Daylight-saving days (E+ RunPeriodControl:DaylightSavingTime),
+        // resolved in the run year's calendar.
+        if let Some(dst) = &model.simulation.daylight_saving_time {
+            let resolve = |text: &str, field: &str| -> Result<u32> {
+                openbse_envelope::DstDate::parse(text)
+                    .map_err(|e| anyhow::anyhow!("daylight_saving_time.{field}: {e}"))?
+                    .day_of_year(env.jan1_dow, env.leap_year)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "daylight_saving_time.{field}: '{text}' does not exist in the \
+                             run year"
+                        )
+                    })
+            };
+            daylight_saving_days = Some((resolve(&dst.start, "start")?, resolve(&dst.end, "end")?));
+        }
+        // Populate holiday dates from simulation settings
+        env.holiday_set = model
+            .simulation
+            .holidays
+            .iter()
+            .map(|h| (h.month, h.day))
+            .collect();
+        if !env.holiday_set.is_empty() {
+            info!("Holidays defined: {} dates", env.holiday_set.len());
+        }
+        info!(
+            "Weather file start day of week: {} (1=Mon..7=Sun)",
+            weather_data.start_day_of_week
         );
+    }
 
-        // Set up ground temperature model for surfaces with `boundary: ground`.
-        //
-        // EnergyPlus uses `Site:GroundTemperature:BuildingSurface` for these surfaces.
-        // When that object is absent (as in DOE prototype buildings), E+ defaults to
-        // 18°C for all months. This is NOT the same as the EPW ground temps or
-        // FCfactorMethod temps, which serve different purposes.
-        //
-        // Priority:
-        //   1. YAML-specified `ground_surface_temperatures` (12 monthly values)
-        //   2. Default: 18°C constant (matches E+ BuildingSurface default)
-        if let Some(ref mut env) = envelope {
-            let mut ground_temp =
-                openbse_envelope::GroundTempModel::from_weather_hours(&weather_data.hours);
+    if let Some(ref env) = envelope {
+        info!(
+            "Envelope built: {} zones, {} surfaces",
+            env.zones.len(),
+            env.surfaces.len()
+        );
+    } else {
+        info!("No envelope defined (HVAC-only simulation)");
+    }
 
-            // YAML-specified ground surface temperatures (or E+ default of 18°C);
-            // validation has checked there are twelve.
-            let gt_monthly = &model.simulation.ground_surface_temperatures;
-            let mut temps = [0.0_f64; 12];
-            temps.copy_from_slice(gt_monthly);
-            ground_temp.monthly_temps = Some(temps);
-            info!(
-                "Ground temp: using YAML monthly temps (Jan={:.1}°C, Jul={:.1}°C, mean={:.1}°C)",
-                temps[0],
-                temps[6],
-                temps.iter().sum::<f64>() / 12.0,
-            );
+    // ── 3b. Configure ground-source heat pump ground temp models ─────────────
+    //
+    // Build a Kusuda-Achenbach ground temperature model from the weather data
+    // and inject Kusuda params + EPW monthly temps into each GSHP component.
+    // The GSHP uses these to compute EWT internally each timestep.
+    {
+        let gshp_kusuda =
+            openbse_envelope::GroundTempModel::from_weather_hours(&weather_data.hours);
 
-            env.ground_temp_model = Some(ground_temp);
-            env.jan1_dow = weather_data.start_day_of_week;
-            env.leap_year = weather_data.leap_year;
-            // Daylight-saving days (E+ RunPeriodControl:DaylightSavingTime),
-            // resolved in the run year's calendar.
-            if let Some(dst) = &model.simulation.daylight_saving_time {
-                let resolve = |text: &str, field: &str| -> Result<u32> {
-                    openbse_envelope::DstDate::parse(text)
-                        .map_err(|e| anyhow::anyhow!("daylight_saving_time.{field}: {e}"))?
-                        .day_of_year(env.jan1_dow, env.leap_year)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "daylight_saving_time.{field}: '{text}' does not exist in the \
-                                 run year"
-                            )
-                        })
-                };
-                daylight_saving_days =
-                    Some((resolve(&dst.start, "start")?, resolve(&dst.end, "end")?));
+        // Find the shallowest EPW ground temperature profile (typically 0.5 m)
+        let epw_monthly: Option<[f64; 12]> = weather_data
+            .ground_temperatures
+            .iter()
+            .min_by(|a, b| {
+                a.depth
+                    .partial_cmp(&b.depth)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|gt| gt.monthly_temps);
+
+        for al in &model.air_loops {
+            for eq in &al.equipment {
+                if let openbse_io::input::EquipmentInput::Gshp(g) = eq {
+                    if let Some(node_idx) = graph.node_by_name(&g.name) {
+                        if let openbse_core::graph::GraphComponent::Air(comp) =
+                            graph.component_mut(node_idx)
+                        {
+                            comp.configure_ground_source(
+                                gshp_kusuda.t_mean,
+                                gshp_kusuda.amplitude,
+                                gshp_kusuda.phase_day,
+                                gshp_kusuda.soil_diffusivity,
+                                g.loop_depth,
+                                epw_monthly,
+                            );
+                            info!(
+                                "GSHP '{}': Kusuda model (mean={:.1}°C, amp={:.1}°C, depth={:.1}m), EPW monthly={}",
+                                g.name,
+                                gshp_kusuda.t_mean,
+                                gshp_kusuda.amplitude,
+                                g.loop_depth,
+                                if epw_monthly.is_some() { "yes" } else { "no" }
+                            );
+                        }
+                    }
+                }
             }
-            // Populate holiday dates from simulation settings
-            env.holiday_set = model
-                .simulation
-                .holidays
+        }
+    }
+
+    // ── 4. Build loop descriptors ──────────────────────────────────────────
+    // Get resolved zones for OA fraction auto-calculation
+    let resolved_zones_for_oa: Vec<openbse_envelope::ZoneInput> = envelope
+        .as_ref()
+        .map(|env| env.zones.iter().map(|z| z.input.clone()).collect())
+        .unwrap_or_else(|| model.zones.clone());
+    let mut loop_infos = build_loop_infos(&model, &resolved_zones_for_oa);
+    let unsized_doas: Vec<String> = loop_infos
+        .iter()
+        .filter(|li| li.system_type == AirLoopSystemType::Doas && li.design_supply_flow <= 0.0)
+        .map(|li| {
+            format!(
+                "DOAS loop '{}' has no flow: give its fan a design_flow_rate, or its zones \
+                 outdoor_air requirements",
+                li.name
+            )
+        })
+        .collect();
+    if !unsized_doas.is_empty() {
+        return Err(stop_on_severe(&mut validation, &err_path, unsized_doas));
+    }
+
+    for w in data_centre_supply_warnings(&model, &loop_infos) {
+        validation.push_warning(w);
+    }
+
+    for li in &loop_infos {
+        info!(
+            "Air loop '{}': type={:?}, zones=[{}], OA={:.0}%",
+            li.name,
+            li.system_type,
+            li.served_zones.join(", "),
+            li.min_oa_fraction * 100.0,
+        );
+    }
+
+    // ── 4a2. Build zone multiplier maps ──────────────────────────────────
+    // Maps zone name → zone_multiplier and component name → multiplier.
+    // The run simulates and sizes one instance of a multiplied zone with its
+    // own instance of the loop. These maps scale the resulting energy and
+    // plant demand once. Validation requires one multiplier per air loop.
+    let zone_multipliers: HashMap<String, u32> = envelope
+        .as_ref()
+        .map(|env| {
+            env.zones
                 .iter()
-                .map(|h| (h.month, h.day))
-                .collect();
-            if !env.holiday_set.is_empty() {
-                info!("Holidays defined: {} dates", env.holiday_set.len());
+                .map(|z| (z.input.name.clone(), z.input.zone_multiplier))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut comp_zone_multiplier: HashMap<String, f64> = HashMap::new();
+    // Zone-level equipment follows its zone: VRF units, one multiplier per
+    // system (validated), and radiant panels.
+    let zone_mult = |zone: &str| zone_multipliers.get(zone).copied().unwrap_or(1) as f64;
+    for sys in &model.vrf_systems {
+        let mult = sys
+            .indoor_units
+            .first()
+            .map_or(1.0, |iu| zone_mult(&iu.zone));
+        comp_zone_multiplier.insert(sys.outdoor_unit.name.clone(), mult);
+        for iu in &sys.indoor_units {
+            comp_zone_multiplier.insert(iu.name.clone(), mult);
+        }
+    }
+    for rp in &model.radiant_panels {
+        comp_zone_multiplier.insert(rp.name.clone(), zone_mult(&rp.zone));
+    }
+    for li in &loop_infos {
+        let mult: f64 = li
+            .served_zones
+            .iter()
+            .filter_map(|z| zone_multipliers.get(z))
+            .max()
+            .copied()
+            .unwrap_or(1) as f64;
+        if mult > 1.0 {
+            for comp_name in &li.component_names {
+                comp_zone_multiplier.insert(comp_name.clone(), mult);
+            }
+            for term_name in li.terminal_boxes.values() {
+                comp_zone_multiplier.insert(term_name.clone(), mult);
             }
             info!(
-                "Weather file start day of week: {} (1=Mon..7=Sun)",
-                weather_data.start_day_of_week
+                "Zone multiplier {:.0} applied to loop '{}' components",
+                mult, li.name
             );
         }
+    }
 
-        if let Some(ref env) = envelope {
-            info!(
-                "Envelope built: {} zones, {} surfaces",
-                env.zones.len(),
-                env.surfaces.len()
-            );
-        } else {
-            info!("No envelope defined (HVAC-only simulation)");
+    // ── 4a-2. Build component submeter map ────────────────────────────────
+    let mut comp_submeter: HashMap<String, String> = HashMap::new();
+    for al in &model.air_loops {
+        for equip in &al.equipment {
+            let (name, sm) = match equip {
+                openbse_io::input::EquipmentInput::Fan(f) => (f.name.clone(), f.submeter.clone()),
+                openbse_io::input::EquipmentInput::HeatingCoil(c) => {
+                    (c.name.clone(), c.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::CoolingCoil(c) => {
+                    (c.name.clone(), c.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::CoolingCoilMultiSpeed(c) => {
+                    (c.name.clone(), c.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::Wshp(w) => (w.name.clone(), w.submeter.clone()),
+                openbse_io::input::EquipmentInput::Gshp(g) => (g.name.clone(), g.submeter.clone()),
+                openbse_io::input::EquipmentInput::HeatRecovery(h) => {
+                    (h.name.clone(), h.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::Humidifier(h) => {
+                    (h.name.clone(), h.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::Duct(d) => (d.name.clone(), d.submeter.clone()),
+                openbse_io::input::EquipmentInput::EvapCooler(e) => {
+                    (e.name.clone(), e.submeter.clone())
+                }
+                openbse_io::input::EquipmentInput::ExternalAir(e) => {
+                    (e.name.clone(), "General".to_string())
+                }
+            };
+            comp_submeter.insert(name, sm);
         }
+        // Terminal boxes (VAV/PFP/DualDuct) from zone_terminals
+        for zt in &al.zone_terminals {
+            if let Some(ref terminal) = zt.terminal {
+                match terminal {
+                    openbse_io::input::TerminalInput::VavBox(vav) => {
+                        comp_submeter.insert(vav.name.clone(), vav.submeter.clone());
+                    }
+                    openbse_io::input::TerminalInput::PfpBox(pfp) => {
+                        comp_submeter.insert(pfp.name.clone(), pfp.submeter.clone());
+                    }
+                    openbse_io::input::TerminalInput::DualDuctBox(dd) => {
+                        comp_submeter.insert(dd.name.clone(), dd.submeter.clone());
+                    }
+                }
+            }
+        }
+    }
+    for pl in &model.plant_loops {
+        for equip in &pl.supply_equipment {
+            let (name, sm) = match equip {
+                openbse_io::input::PlantEquipmentInput::Boiler(b) => {
+                    (b.name.clone(), b.submeter.clone())
+                }
+                openbse_io::input::PlantEquipmentInput::Chiller(c) => {
+                    (c.name.clone(), c.submeter.clone())
+                }
+                openbse_io::input::PlantEquipmentInput::CoolingTower(t) => {
+                    (t.name.clone(), t.submeter.clone())
+                }
+                openbse_io::input::PlantEquipmentInput::Pump(p) => {
+                    (p.name.clone(), p.submeter.clone())
+                }
+                openbse_io::input::PlantEquipmentInput::HeatExchanger(_) => continue,
+                openbse_io::input::PlantEquipmentInput::ThermalStorage(ts) => {
+                    (ts.name.clone(), ts.submeter.clone())
+                }
+                openbse_io::input::PlantEquipmentInput::ExternalPlant(e) => {
+                    (e.name.clone(), "General".to_string())
+                }
+            };
+            comp_submeter.insert(name, sm);
+        }
+    }
 
-        // ── 3b. Configure ground-source heat pump ground temp models ─────────────
-        //
-        // Build a Kusuda-Achenbach ground temperature model from the weather data
-        // and inject Kusuda params + EPW monthly temps into each GSHP component.
-        // The GSHP uses these to compute EWT internally each timestep.
+    for pump in model.dhw_systems.iter().filter_map(|d| d.pump.as_ref()) {
+        comp_submeter.insert(pump.name.clone(), pump.submeter.clone());
+    }
+
+    // ── Duct → ambient-zone map ───────────────────────────────────────────
+    // Maps each supply-duct component to the zone surrounding it, when that
+    // ambient is a real (modeled) zone rather than "outdoor"/"ground". Used
+    // to deposit duct conduction + leakage losses into that zone (#70).
+    let mut duct_ambient_zones: HashMap<String, String> = HashMap::new();
+    for al in &model.air_loops {
+        for equip in &al.equipment {
+            if let openbse_io::input::EquipmentInput::Duct(d) = equip {
+                if d.ambient_zone != "outdoor" && d.ambient_zone != "ground" {
+                    duct_ambient_zones.insert(d.name.clone(), d.ambient_zone.clone());
+                }
+            }
+        }
+    }
+
+    // Override submeter for CRAC/CRAH loops → all components → "datacenter"
+    for al in &model.air_loops {
+        if al.system_type == Some(AirLoopSystemType::Crac)
+            || al.system_type == Some(AirLoopSystemType::Crah)
         {
-            let gshp_kusuda =
-                openbse_envelope::GroundTempModel::from_weather_hours(&weather_data.hours);
+            for equip in &al.equipment {
+                comp_submeter.insert(equip.name().to_string(), "datacenter".to_string());
+            }
+        }
+    }
 
-            // Find the shallowest EPW ground temperature profile (typically 0.5 m)
-            let epw_monthly: Option<[f64; 12]> = weather_data
-                .ground_temperatures
+    if model.zones.iter().any(|z| z.data_center.is_some())
+        && !comp_submeter.values().any(|m| m == "datacenter")
+    {
+        validation.push_warning(
+            "Data centre zones are modelled, but no HVAC equipment is tagged \
+             `submeter: datacenter`: the ASHRAE 90.4 MLC counts only tagged energy and is \
+             not evaluated"
+                .to_string(),
+        );
+    }
+
+    // ── 4a-3. Build component kind map for energy accounting ─────────────
+    let mut comp_kind_map: HashMap<String, ComponentKind> = HashMap::new();
+    for al in &model.air_loops {
+        for equip in &al.equipment {
+            comp_kind_map.insert(equip.name().to_string(), equip.component_kind());
+        }
+        for zt in &al.zone_terminals {
+            if let Some(ref terminal) = zt.terminal {
+                match terminal {
+                    openbse_io::input::TerminalInput::VavBox(vav) => {
+                        comp_kind_map.insert(vav.name.clone(), ComponentKind::HeatingCoil);
+                    }
+                    openbse_io::input::TerminalInput::PfpBox(pfp) => {
+                        comp_kind_map.insert(pfp.name.clone(), ComponentKind::HeatingCoil);
+                    }
+                    openbse_io::input::TerminalInput::DualDuctBox(dd) => {
+                        comp_kind_map.insert(dd.name.clone(), ComponentKind::DualDuctBox);
+                    }
+                }
+            }
+        }
+    }
+    for pl in &model.plant_loops {
+        for equip in &pl.supply_equipment {
+            comp_kind_map.insert(equip.name().to_string(), equip.component_kind());
+        }
+    }
+    // Override kind for CRAC/CRAH cooling coils
+    for al in &model.air_loops {
+        let dc_kind = match al.system_type {
+            Some(AirLoopSystemType::Crac) => Some(ComponentKind::Crac),
+            Some(AirLoopSystemType::Crah) => Some(ComponentKind::Crah),
+            _ => None,
+        };
+        if let Some(kind) = dc_kind {
+            for equip in &al.equipment {
+                if let openbse_io::input::EquipmentInput::CoolingCoil(c) = equip {
+                    comp_kind_map.insert(c.name.clone(), kind);
+                }
+                if let openbse_io::input::EquipmentInput::CoolingCoilMultiSpeed(c) = equip {
+                    comp_kind_map.insert(c.name.clone(), kind);
+                }
+            }
+        }
+    }
+
+    // DHW pumps
+    for dhw in &model.dhw_systems {
+        if let Some(ref pump) = dhw.pump {
+            comp_kind_map.insert(pump.name.clone(), ComponentKind::Pump);
+        }
+    }
+    // Exhaust fans (named "Exhaust Fan {zone_name}" in energy accounting)
+    for zone in &resolved_zones_for_oa {
+        comp_kind_map.insert(format!("Exhaust Fan {}", zone.name), ComponentKind::Fan);
+    }
+
+    // ── 4b. Build DHW systems ────────────────────────────────────────────
+    // For mains correlations that take their statistics from the weather file.
+    let mains_dry_bulb_stats = weather_data.dry_bulb_statistics();
+    // With no envelope, nothing else holds the model's schedules.
+    let hvac_only_schedules =
+        openbse_envelope::ScheduleManager::from_inputs(if envelope.is_none() {
+            model.schedules.clone()
+        } else {
+            Vec::new()
+        });
+    let mut dhw_systems: Vec<openbse_components::water_heater::WaterHeater> = model
+        .dhw_systems
+        .iter()
+        .map(|dhw_input| -> Result<_> {
+            use openbse_components::water_heater::{WaterHeater, WaterHeaterFuel};
+            let fuel = match dhw_input.water_heater.fuel_type.as_str() {
+                "electric" | "Electric" => WaterHeaterFuel::Electric,
+                "heat_pump" | "HeatPump" | "hpwh" => WaterHeaterFuel::HeatPump,
+                _ => WaterHeaterFuel::Gas,
+            };
+            let mut wh = WaterHeater::new(
+                &dhw_input.water_heater.name,
+                fuel,
+                dhw_input.water_heater.tank_volume,
+                dhw_input.water_heater.capacity,
+                dhw_input.water_heater.efficiency,
+                dhw_input.water_heater.setpoint,
+                dhw_input.water_heater.ua_standby,
+            );
+            wh.deadband = dhw_input.water_heater.deadband;
+            wh.parasitic_power = dhw_input.water_heater.parasitic_power;
+            wh.control_type = match dhw_input.water_heater.control_type.as_str() {
+                "modulate" | "Modulate" => {
+                    openbse_components::water_heater::WaterHeaterControl::Modulate
+                }
+                _ => openbse_components::water_heater::WaterHeaterControl::OnOff,
+            };
+            let wh_input = &dhw_input.water_heater;
+            let named_curve = |name: &Option<String>, field: &str| -> Result<_> {
+                name.as_ref()
+                    .map(|n| {
+                        model
+                            .performance_curves
+                            .iter()
+                            .find(|pc| pc.name() == n)
+                            .cloned()
+                            .with_context(|| {
+                                format!(
+                                    "water heater '{}': {field} '{n}' not found in performance_curves",
+                                    wh_input.name
+                                )
+                            })
+                    })
+                    .transpose()
+            };
+            if let Some(curve) = named_curve(&wh_input.capacity_curve, "capacity_curve")? {
+                wh.hp_capacity_curve = curve;
+            }
+            if let Some(curve) = named_curve(&wh_input.cop_curve, "cop_curve")? {
+                wh.hp_cop_curve = curve;
+            }
+            wh.hp_rated_shr = wh_input.rated_shr;
+            wh.hp_min_inlet_temp = wh_input.min_inlet_air_temp;
+            wh.backup_capacity = wh_input.backup_capacity;
+            Ok(wh)
+        })
+        .collect::<Result<_>>()?;
+    if !dhw_systems.is_empty() {
+        info!("DHW systems built: {}", dhw_systems.len());
+    }
+
+    // Build DHW circulation pumps from PumpInput (reusing the real Pump component)
+    let mut dhw_pumps: Vec<Option<openbse_components::pump::Pump>> = model
+        .dhw_systems
+        .iter()
+        .map(|dhw_input| {
+            dhw_input.pump.as_ref().map(|p| {
+                // Autosize design flow to sum of peak draw rates [L/s → m³/s]
+                let design_flow = if p.design_flow_rate.is_autosize() {
+                    dhw_input
+                        .loads
+                        .iter()
+                        .map(|l| l.peak_flow_rate / 1000.0)
+                        .sum()
+                } else {
+                    p.design_flow_rate.to_f64()
+                };
+                p.build(design_flow)
+            })
+        })
+        .collect();
+
+    // (pump_names, humidifier_names, heat_recovery_names replaced by comp_kind_map above)
+
+    // ── 4c. Build radiant panels ──────────────────────────────────────────
+    // Radiant panels are zone-level equipment (not part of air loops).
+    // Water-source panels participate in plant loops as demand-side components.
+    // Electric panels compute output directly from thermostat mode.
+    let mut radiant_panels: Vec<openbse_components::radiant_panel::RadiantPanel> = model
+        .radiant_panels
+        .iter()
+        .map(|rp| {
+            use openbse_components::radiant_panel::{RadiantPanel, RadiantPanelSource};
+            use openbse_io::input::RadiantPanelSourceInput;
+            let source = match rp.source {
+                RadiantPanelSourceInput::HotWater => RadiantPanelSource::HotWater,
+                RadiantPanelSourceInput::ChilledWater => RadiantPanelSource::ChilledWater,
+                RadiantPanelSourceInput::Electric => RadiantPanelSource::Electric,
+            };
+            let cap = rp.rated_capacity.to_f64();
+            let rf = rp.effective_radiant_fraction();
+            // Rated at, and starting from, its loop's design supply water.
+            let design_water = rp
+                .plant_loop
+                .as_deref()
+                .and_then(|l| model.plant_loops.iter().find(|pl| pl.name == l))
+                .map_or(0.0, |pl| pl.design_supply_temp);
+            RadiantPanel {
+                name: rp.name.clone(),
+                submeter: rp.submeter.clone(),
+                zone: rp.zone.clone(),
+                source,
+                rated_capacity: cap,
+                radiant_fraction: rf,
+                ua: rp.ua,
+                rated_water_temp: design_water,
+                entering_water_temp: design_water,
+                plr: 0.0,
+                power: 0.0,
+                thermal_output_to_zone: 0.0,
+                convective_output: 0.0,
+                radiant_output: 0.0,
+            }
+        })
+        .collect();
+    if !radiant_panels.is_empty() {
+        info!("Radiant panels built: {}", radiant_panels.len());
+    }
+
+    // ── 5. Set up simulation timing ─────────────────────────────────────────
+    let config = SimulationConfig {
+        timesteps_per_hour: model.simulation.timesteps_per_hour,
+        start_month: model.simulation.start_month,
+        start_day: model.simulation.start_day,
+        end_month: model.simulation.end_month,
+        end_day: model.simulation.end_day,
+    };
+
+    let days_in_months: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let dt = 3600.0 / config.timesteps_per_hour as f64;
+
+    let start_hour = day_of_year(config.start_month, config.start_day, &days_in_months) * 24;
+    let end_hour = (day_of_year(config.end_month, config.end_day, &days_in_months) + 1) * 24;
+    // Weather record N is used as hour N of the year, so the file must start
+    // on 1 January and reach the end of the run period. Trimming the run to
+    // a short file would silently drop the missing days.
+    if let Some(first) = weather_data.hours.first() {
+        if (first.month, first.day, first.hour) != (1, 1, 1) {
+            anyhow::bail!(
+                "Weather file {} starts on {:02}/{:02} hour {}; it must start on 01/01 hour 1",
+                weather_path.display(),
+                first.month,
+                first.day,
+                first.hour
+            );
+        }
+    }
+    if end_hour as usize > weather_data.hours.len() {
+        let (last_month, last_day, last_hour) = weather_data
+            .hours
+            .last()
+            .map_or((0, 0, 0), |h| (h.month, h.day, h.hour));
+        anyhow::bail!(
+            "Weather file {} ends on {:02}/{:02} hour {} ({} hourly records), but the run \
+             period ends on {:02}/{:02}. Use a weather file that covers the whole period \
+             or shorten the run.",
+            weather_path.display(),
+            last_month,
+            last_day,
+            last_hour,
+            weather_data.hours.len(),
+            config.end_month,
+            config.end_day
+        );
+    }
+    let total_timesteps = (end_hour - start_hour) * config.timesteps_per_hour;
+
+    info!(
+        "Simulation: {}/{} to {}/{}, {} timesteps/hr, {} total timesteps",
+        config.start_month,
+        config.start_day,
+        config.end_month,
+        config.end_day,
+        config.timesteps_per_hour,
+        total_timesteps,
+    );
+
+    // Initialize envelope. Its warnings and errors go into the .err file
+    // with the validation diagnostics, so a run that failed or carries
+    // numerical warnings never reports "Errors: 0, Warnings: 0".
+    if let Some(ref mut env) = envelope {
+        let init = env.initialize(dt);
+        for w in &env.init_warnings {
+            validation.push_warning(w.clone());
+        }
+        if let Err(e) = &init {
+            validation.push_severe(e.clone());
+        }
+        if init.is_err() || !env.init_warnings.is_empty() {
+            if let Err(e) = std::fs::write(&err_path, validation.to_err_file()) {
+                warn!("Could not write error file {}: {}", err_path.display(), e);
+            }
+        }
+        init.map_err(|e| anyhow::anyhow!("Failed to initialize envelope: {}", e))?;
+    }
+
+    // Still needed for the has-external-HVAC check below.
+    let resolved_thermostats = resolve_thermostats(&model);
+
+    // Gather zone setpoints from the controls framework.
+    //
+    // The openbse-controls layer is the single source of truth for zone
+    // setpoints: the ZoneThermostat controllers built from the model emit
+    // SetZoneSetpoints actions, which we fold into the per-zone maps consumed
+    // by the HVAC engine (`simulate_all_loops`). This makes the controls
+    // crate live on the simulation path (issue #75) and is behavior-
+    // preserving — the emitted setpoints are exactly the resolved-thermostat
+    // values that previously populated these maps directly.
+    //
+    // The thermostat setpoints are static, so the controllers are evaluated
+    // once here. Per-timestep evaluation at the predictor step (needed for
+    // schedule-varying or sensed-state setpoints) belongs with the dynamic
+    // controls work in the #75 follow-up, where it changes behavior and can
+    // be validated on its own.
+    let mut zone_heating_setpoints: HashMap<String, f64> = HashMap::new();
+    let mut zone_cooling_setpoints: HashMap<String, f64> = HashMap::new();
+    let mut zone_unocc_heating_setpoints: HashMap<String, f64> = HashMap::new();
+    let mut zone_unocc_cooling_setpoints: HashMap<String, f64> = HashMap::new();
+    let mut zone_design_flows: HashMap<String, f64> = HashMap::new();
+
+    {
+        use openbse_controls::state::{ControlAction, SystemState};
+
+        // SetZoneSetpoints is independent of sensed state, so trivial seeds
+        // are sufficient to extract the setpoints from each controller.
+        let seed_air = openbse_psychrometrics::MoistAirState::from_tdb_rh(20.0, 0.5, 101325.0);
+        let seed_state = SystemState::new(seed_air);
+        let seed_ctx = SimulationContext {
+            timestep: TimeStep {
+                month: config.start_month,
+                day: config.start_day,
+                hour: 1,
+                sub_hour: 1,
+                timesteps_per_hour: config.timesteps_per_hour,
+                sim_time_s: 0.0,
+                dt,
+            },
+            outdoor_air: seed_air,
+            day_type: DayType::WeatherDay,
+            is_sizing: false,
+            sizing_internal_gains: SizingInternalGains::Full,
+        };
+
+        let mut unapplied_controls = 0usize;
+        for controller in controllers.iter_mut() {
+            controller.update(&seed_state, &seed_ctx);
+            for action in controller.actions() {
+                match action {
+                    ControlAction::SetZoneSetpoints {
+                        zone,
+                        heating_setpoint,
+                        cooling_setpoint,
+                        unoccupied_heating_setpoint,
+                        unoccupied_cooling_setpoint,
+                    } => {
+                        zone_heating_setpoints.insert(zone.clone(), *heating_setpoint);
+                        zone_cooling_setpoints.insert(zone.clone(), *cooling_setpoint);
+                        zone_unocc_heating_setpoints
+                            .insert(zone.clone(), *unoccupied_heating_setpoint);
+                        zone_unocc_cooling_setpoints
+                            .insert(zone.clone(), *unoccupied_cooling_setpoint);
+                    }
+                    // SetpointController / PlantLoopSetpoint actions from the
+                    // `controls:` block. Honored in HVAC-only mode (see the
+                    // ControlSignals built later) but inert on the coupled
+                    // envelope+HVAC path pending the #75 follow-up.
+                    _ => unapplied_controls += 1,
+                }
+            }
+        }
+
+        if unapplied_controls > 0 && envelope.is_some() {
+            warn!(
+                "{} explicit `controls:` action(s) parsed but not applied on the coupled \
+                 envelope+HVAC path (setpoint managers / plant-loop setpoints); they take \
+                 effect only in HVAC-only mode. See issue #75.",
+                unapplied_controls
+            );
+        }
+    }
+
+    // Per-zone setpoint schedules (e.g. night setback). Empty for zones
+    // without a schedule.
+    let mut zone_sp_schedule = ZoneSetpointSchedules::default();
+    for tstat in &resolved_thermostats {
+        for zone_name in &tstat.zones {
+            if !tstat.thermostat_schedule.is_empty() {
+                zone_sp_schedule
+                    .entries
+                    .insert(zone_name.clone(), tstat.thermostat_schedule.clone());
+            }
+            if tstat.heating_setpoint_schedule.is_some()
+                || tstat.cooling_setpoint_schedule.is_some()
+            {
+                zone_sp_schedule.named.insert(
+                    zone_name.clone(),
+                    (
+                        tstat.heating_setpoint_schedule.clone(),
+                        tstat.cooling_setpoint_schedule.clone(),
+                    ),
+                );
+            }
+        }
+    }
+
+    // Gather design zone flows from air loop controls (not thermostats).
+    // Each air loop's controls.design_zone_flow applies to all zones it
+    // serves, EXCEPT a zone whose VAV terminal box declares an explicit
+    // max_air_flow — that per-zone design flow takes precedence (multi-zone
+    // reheat systems give each zone its own design airflow).
+    for al in &model.air_loops {
+        let flow = al.controls.design_zone_flow.to_f64();
+        for zc in &al.zone_terminals {
+            let zone_flow = match &zc.terminal {
+                Some(openbse_io::input::TerminalInput::VavBox(vb)) => {
+                    let mx = vb.max_air_flow.to_f64();
+                    if mx > 0.0 {
+                        mx
+                    } else {
+                        flow
+                    }
+                }
+                _ => flow,
+            };
+            zone_design_flows.insert(zc.zone.clone(), zone_flow);
+        }
+    }
+
+    // Build OA handling flags for sizing: zones served by HVAC with
+    // min_oa_fraction=0 (e.g. PTAC with separate ERV) have zone OA flowing
+    // directly, so sizing must include that OA load.
+    let sizing_oa_handled = zones_with_hvac_outdoor_air(&loop_infos);
+
+    // ── Design Day Sizing Run ──────────────────────────────────────────
+    // Two-stage ASHRAE-compliant sizing:
+    //   Stage 1: Zone sizing — peak loads per zone from ALL design days
+    //   Stage 2: System sizing — coincident peak system loads
+    // Zone peak loads for VRF autosizing (populated during sizing, used after)
+    let mut vrf_zone_peak_heating: HashMap<String, f64> = HashMap::new();
+    let mut vrf_zone_peak_cooling: HashMap<String, f64> = HashMap::new();
+    let mut vrf_zone_design_flow: HashMap<String, f64> = HashMap::new();
+    // Air each water coil sees at its design point, for its water side.
+    let mut water_coil_air: HashMap<String, WaterCoilAir> = HashMap::new();
+    if !model.design_days.is_empty() {
+        if let Some(ref mut env) = envelope {
+            let latitude = weather_data.location.latitude;
+            let zone_supply_temps = zone_design_supply_temps(&loop_infos, &model.vrf_systems);
+            let zone_supply_humidity = zone_design_supply_humidity(&loop_infos, &model.air_loops);
+            // Zones whose lighting return-air heat goes to the return, not
+            // into the zone load (E+ `CalcZoneLeavingConditions`).
+            let return_air_zones: HashSet<String> = loop_infos
                 .iter()
-                .min_by(|a, b| {
-                    a.depth
-                        .partial_cmp(&b.depth)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|gt| gt.monthly_temps);
+                .filter(|li| li.carries_return_air_heat())
+                .flat_map(|li| li.served_zones.iter().cloned())
+                .collect();
 
-            for al in &model.air_loops {
-                for eq in &al.equipment {
-                    if let openbse_io::input::EquipmentInput::Gshp(g) = eq {
-                        if let Some(node_idx) = graph.node_by_name(&g.name) {
-                            if let openbse_core::graph::GraphComponent::Air(comp) =
-                                graph.component_mut(node_idx)
+            let sizing_result = openbse_io::sizing::run_sizing(
+                env,
+                &model.design_days,
+                &resolved_thermostats,
+                latitude,
+                &weather_data.hours,
+                output_dir,
+                input_stem,
+                &zone_supply_temps,
+                &zone_supply_humidity,
+                &return_air_zones,
+                model.simulation.heating_sizing_factor,
+                model.simulation.cooling_sizing_factor,
+                &sizing_oa_handled,
+                model.simulation.timesteps_per_hour,
+                model.simulation.sizing_fan_delta_t,
+                model.simulation.auto_cooling_design_days,
+                model.simulation.averaging_window() as usize,
+            );
+
+            // Store zone peaks for VRF autosizing
+            vrf_zone_peak_heating = sizing_result.zone_peak_heating.clone();
+            vrf_zone_peak_cooling = sizing_result.zone_peak_cooling.clone();
+            vrf_zone_design_flow = sizing_result.zone_design_airflow.clone();
+
+            // Apply sized zone airflows (override design_zone_flow).
+            for (zone_name, &flow) in &sizing_result.zone_design_airflow {
+                zone_design_flows.insert(zone_name.clone(), flow);
+            }
+
+            // Apply sized capacities to HVAC components.
+            //
+            // Every loop type goes through the same routine (#229), differing
+            // only in its flow, outdoor air and coil outlet temperatures.
+            use openbse_core::types::is_autosize;
+
+            let air_density = site_standard_air_density(&model);
+            let mut loop_comp_sizing: HashMap<String, LoopCoilSizing> = HashMap::new();
+
+            for li in &loop_infos {
+                let fan_flow = li.fan_names.iter().find_map(|f| {
+                    let idx = graph.node_by_name(f)?;
+                    match graph.component(idx) {
+                        GraphComponent::Air(comp) => comp.design_air_flow_rate(),
+                        _ => None,
+                    }
+                });
+                let controls = model.air_loops.iter().find(|al| al.name == li.name);
+                let design = size_air_loop(
+                    li,
+                    controls,
+                    fan_flow,
+                    air_density,
+                    &zone_design_flows,
+                    &sizing_result.zone_sizing,
+                );
+                for comp_name in &li.component_names {
+                    loop_comp_sizing.insert(comp_name.clone(), design);
+                    let air = match li.component_kinds.get(comp_name) {
+                        Some(ComponentKind::HeatingCoil) => {
+                            design.heat_air.map(|(m, t)| WaterCoilAir {
+                                flow: Some(m),
+                                inlet: (t, 0.008),
+                            })
+                        }
+                        Some(ComponentKind::CoolingCoil) => {
+                            design.cool_air.map(|(m, inlet)| WaterCoilAir {
+                                flow: Some(m),
+                                inlet,
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(air) = air {
+                        water_coil_air.insert(comp_name.clone(), air);
+                    }
+                }
+                // Terminals reheat the loop's cooling supply air.
+                for term_name in li.terminal_boxes.values() {
+                    water_coil_air.insert(
+                        term_name.clone(),
+                        WaterCoilAir {
+                            flow: None,
+                            inlet: (li.cooling_supply_temp, 0.008),
+                        },
+                    );
+                }
+            }
+
+            for comp in graph.air_components_mut() {
+                let name = comp.name().to_string();
+                let kind = comp.component_kind();
+
+                // Only autosize components that belong to an air loop's equipment list.
+                // Terminal boxes (VAV boxes, PFP boxes) are handled separately below
+                // with zone-specific sizing. Without this guard, terminal boxes would
+                // get the full system flow/capacity from the unwrap_or default, then
+                // the terminal-specific sizing would skip them (no longer autosize).
+                let Some(&design) = loop_comp_sizing.get(&name) else {
+                    continue; // Skip terminal boxes and other non-loop components
+                };
+                let (loop_flow, loop_heat, loop_cool) =
+                    (design.volume_flow, design.heating, design.cooling);
+
+                // Autosize fan flow rate
+                if let Some(_flow) = comp.design_air_flow_rate() {
+                    // Fan has a non-autosize value — skip
+                } else {
+                    comp.set_design_air_flow_rate(loop_flow);
+                    info!("Autosized '{}' flow rate: {:.4} m³/s", name, loop_flow);
+                }
+
+                // Autosize coil capacities (dispatch on ComponentKind —
+                // name-substring matching silently missed unconventional
+                // coil names; see code review CR-1)
+                if matches!(kind, ComponentKind::HeatingCoil) {
+                    if let Some(cap) = comp.nominal_capacity() {
+                        if is_autosize(cap) {
+                            comp.set_nominal_capacity(loop_heat);
+                            info!(
+                                "Autosized '{}' capacity: {:.0} W ({:.1} kW)",
+                                name,
+                                loop_heat,
+                                loop_heat / 1000.0
+                            );
+                        }
+                    }
+                }
+                if matches!(kind, ComponentKind::CoolingCoil | ComponentKind::EvapCooler) {
+                    if let Some(cap) = comp.nominal_capacity() {
+                        if is_autosize(cap) {
+                            let rated = match comp
+                                .design_capacity_modifier(design.t_wb_in, design.t_outdoor)
                             {
-                                comp.configure_ground_source(
-                                    gshp_kusuda.t_mean,
-                                    gshp_kusuda.amplitude,
-                                    gshp_kusuda.phase_day,
-                                    gshp_kusuda.soil_diffusivity,
-                                    g.loop_depth,
-                                    epw_monthly,
-                                );
+                                Some((modifier, range)) => {
+                                    openbse_io::system_sizing::dx_rated_capacity(
+                                        loop_cool, modifier, loop_flow, range,
+                                    )
+                                }
+                                None => loop_cool,
+                            };
+                            comp.set_nominal_capacity(rated);
+                            info!(
+                                "Autosized '{}' capacity: {:.0} W ({:.1} kW; design load {:.0} W)",
+                                name,
+                                rated,
+                                rated / 1000.0,
+                                loop_cool
+                            );
+                        }
+                    }
+                }
+
+                // ── GSHP: autosize both cooling and heating capacities ───────
+                if matches!(kind, ComponentKind::Gshp) {
+                    if let Some(cool_cap) = comp.nominal_capacity() {
+                        if is_autosize(cool_cap) {
+                            comp.set_nominal_capacity(loop_cool);
+                            comp.set_heating_capacity(loop_heat);
+                            info!(
+                                "Autosized GSHP '{}': cooling={:.0}W, heating={:.0}W",
+                                name, loop_cool, loop_heat
+                            );
+                        }
+                    }
+                }
+            }
+
+            // ── Terminal Box Sizing ───────────────────────────────────────
+            //
+            // Terminal boxes (VAV boxes, PFP boxes) are per-zone components
+            // that need zone-specific sizing for airflow and reheat capacity.
+            //
+            // Unlike AHU components (sized to system-wide peaks), terminals
+            // are sized to their individual zone's peak loads:
+            //   max_air_flow    = zone peak design airflow [kg/s]
+            //   reheat_capacity = see `terminal_reheat_capacity`
+            //
+            for li in &loop_infos {
+                for (zone_name, term_name) in &li.terminal_boxes {
+                    if let Some(node_idx) = graph.node_by_name(term_name) {
+                        if let GraphComponent::Air(comp) = graph.component_mut(node_idx) {
+                            // Size terminal max_air_flow from the zone design
+                            // flow the VAV control works with, so the box
+                            // minimum is the same fraction of it as in E+.
+                            if comp.design_air_flow_rate().is_none() {
+                                let zone_flow =
+                                    zone_design_flows.get(zone_name).copied().unwrap_or(0.1);
+                                // Set in kg/s — terminal boxes use max_air_flow as mass flow
+                                // (compared against inlet.mass_flow in kg/s), unlike fans
+                                // which use design_flow_rate in m³/s.
+                                comp.set_design_air_flow_rate(zone_flow);
                                 info!(
-                                    "GSHP '{}': Kusuda model (mean={:.1}°C, amp={:.1}°C, depth={:.1}m), EPW monthly={}",
-                                    g.name,
-                                    gshp_kusuda.t_mean,
-                                    gshp_kusuda.amplitude,
-                                    g.loop_depth,
-                                    if epw_monthly.is_some() { "yes" } else { "no" }
+                                    "Autosized terminal '{}' max airflow: {:.4} kg/s",
+                                    term_name, zone_flow
                                 );
+                            }
+
+                            // Heating maximum flow: the zone's design heating
+                            // flow (E+ SingleDuct sizing, ReverseWithLimits).
+                            if let Some(&heat_flow) =
+                                sizing_result.zone_heating_airflow.get(zone_name)
+                            {
+                                comp.size_reheat_flow(heat_flow);
+                            }
+
+                            if let Some(cap) = comp.nominal_capacity() {
+                                if is_autosize(cap) {
+                                    let zone_heat = sizing_result
+                                        .zone_peak_heating
+                                        .get(zone_name)
+                                        .copied()
+                                        .unwrap_or(0.0);
+                                    let zone_temp = resolved_thermostats
+                                        .iter()
+                                        .find(|t| t.zones.contains(zone_name))
+                                        .map(|t| t.heating_setpoint)
+                                        .unwrap_or(21.0);
+                                    // Primary air at the loop's central heating
+                                    // design temperature when given (E+
+                                    // GetHeatingSATempForSizing with a central
+                                    // heating coil), else its cooling supply.
+                                    let primary_temp = model
+                                        .air_loops
+                                        .iter()
+                                        .find(|al| al.name == li.name)
+                                        .and_then(|al| al.controls.central_heating_supply_temp)
+                                        .unwrap_or(li.cooling_supply_temp);
+                                    let reheat = terminal_reheat_capacity(
+                                        zone_heat,
+                                        comp.reheat_primary_air_flow().unwrap_or(0.0),
+                                        primary_temp,
+                                        zone_temp,
+                                    );
+                                    comp.set_nominal_capacity(reheat);
+                                    info!(
+                                        "Autosized terminal '{}' reheat capacity: {:.0} W \
+                                         ({:.1} kW; zone load {:.0} W)",
+                                        term_name,
+                                        reheat,
+                                        reheat / 1000.0,
+                                        zone_heat
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // ── 4. Build loop descriptors ──────────────────────────────────────────
-        // Get resolved zones for OA fraction auto-calculation
-        let resolved_zones_for_oa: Vec<openbse_envelope::ZoneInput> = envelope
-            .as_ref()
-            .map(|env| env.zones.iter().map(|z| z.input.clone()).collect())
-            .unwrap_or_else(|| model.zones.clone());
-        let mut loop_infos = build_loop_infos(&model, &resolved_zones_for_oa);
-        let unsized_doas: Vec<String> = loop_infos
-            .iter()
-            .filter(|li| li.system_type == AirLoopSystemType::Doas && li.design_supply_flow <= 0.0)
-            .map(|li| {
-                format!(
-                    "DOAS loop '{}' has no flow: give its fan a design_flow_rate, or its zones \
-                     outdoor_air requirements",
-                    li.name
-                )
-            })
-            .collect();
-        if !unsized_doas.is_empty() {
-            return Err(stop_on_severe(&mut validation, &err_path, unsized_doas));
-        }
-
-        for w in data_centre_supply_warnings(&model, &loop_infos) {
-            validation.push_warning(w);
-        }
-
-        for li in &loop_infos {
-            info!(
-                "Air loop '{}': type={:?}, zones=[{}], OA={:.0}%",
-                li.name,
-                li.system_type,
-                li.served_zones.join(", "),
-                li.min_oa_fraction * 100.0,
-            );
-        }
-
-        // ── 4a2. Build zone multiplier maps ──────────────────────────────────
-        // Maps zone name → zone_multiplier and component name → multiplier.
-        // The run simulates and sizes one instance of a multiplied zone with its
-        // own instance of the loop. These maps scale the resulting energy and
-        // plant demand once. Validation requires one multiplier per air loop.
-        let zone_multipliers: HashMap<String, u32> = envelope
-            .as_ref()
-            .map(|env| {
-                env.zones
-                    .iter()
-                    .map(|z| (z.input.name.clone(), z.input.zone_multiplier))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut comp_zone_multiplier: HashMap<String, f64> = HashMap::new();
-        // Zone-level equipment follows its zone: VRF units, one multiplier per
-        // system (validated), and radiant panels.
-        let zone_mult = |zone: &str| zone_multipliers.get(zone).copied().unwrap_or(1) as f64;
-        for sys in &model.vrf_systems {
-            let mult = sys
-                .indoor_units
-                .first()
-                .map_or(1.0, |iu| zone_mult(&iu.zone));
-            comp_zone_multiplier.insert(sys.outdoor_unit.name.clone(), mult);
-            for iu in &sys.indoor_units {
-                comp_zone_multiplier.insert(iu.name.clone(), mult);
-            }
-        }
-        for rp in &model.radiant_panels {
-            comp_zone_multiplier.insert(rp.name.clone(), zone_mult(&rp.zone));
-        }
-        for li in &loop_infos {
-            let mult: f64 = li
-                .served_zones
-                .iter()
-                .filter_map(|z| zone_multipliers.get(z))
-                .max()
-                .copied()
-                .unwrap_or(1) as f64;
-            if mult > 1.0 {
-                for comp_name in &li.component_names {
-                    comp_zone_multiplier.insert(comp_name.clone(), mult);
+            // ── Dual-Duct Box Autosizing ──────────────────────────────────
+            //
+            // Dual-duct boxes are CAV — design_flow is constant at all times.
+            // Size each box from the zone's peak design airflow (max of heating
+            // and cooling design flows), same as VAV max_air_flow.
+            for li in &mut loop_infos {
+                if li.system_type != AirLoopSystemType::DualDuct {
+                    continue;
                 }
-                for term_name in li.terminal_boxes.values() {
-                    comp_zone_multiplier.insert(term_name.clone(), mult);
-                }
-                info!(
-                    "Zone multiplier {:.0} applied to loop '{}' components",
-                    mult, li.name
-                );
-            }
-        }
-
-        // ── 4a-2. Build component submeter map ────────────────────────────────
-        let mut comp_submeter: HashMap<String, String> = HashMap::new();
-        for al in &model.air_loops {
-            for equip in &al.equipment {
-                let (name, sm) = match equip {
-                    openbse_io::input::EquipmentInput::Fan(f) => {
-                        (f.name.clone(), f.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::HeatingCoil(c) => {
-                        (c.name.clone(), c.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::CoolingCoil(c) => {
-                        (c.name.clone(), c.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::CoolingCoilMultiSpeed(c) => {
-                        (c.name.clone(), c.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::Wshp(w) => {
-                        (w.name.clone(), w.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::Gshp(g) => {
-                        (g.name.clone(), g.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::HeatRecovery(h) => {
-                        (h.name.clone(), h.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::Humidifier(h) => {
-                        (h.name.clone(), h.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::Duct(d) => {
-                        (d.name.clone(), d.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::EvapCooler(e) => {
-                        (e.name.clone(), e.submeter.clone())
-                    }
-                    openbse_io::input::EquipmentInput::ExternalAir(e) => {
-                        (e.name.clone(), "General".to_string())
-                    }
-                };
-                comp_submeter.insert(name, sm);
-            }
-            // Terminal boxes (VAV/PFP/DualDuct) from zone_terminals
-            for zt in &al.zone_terminals {
-                if let Some(ref terminal) = zt.terminal {
-                    match terminal {
-                        openbse_io::input::TerminalInput::VavBox(vav) => {
-                            comp_submeter.insert(vav.name.clone(), vav.submeter.clone());
-                        }
-                        openbse_io::input::TerminalInput::PfpBox(pfp) => {
-                            comp_submeter.insert(pfp.name.clone(), pfp.submeter.clone());
-                        }
-                        openbse_io::input::TerminalInput::DualDuctBox(dd) => {
-                            comp_submeter.insert(dd.name.clone(), dd.submeter.clone());
-                        }
+                for (zone_name, dd_box) in &mut li.dd_boxes {
+                    if is_autosize(dd_box.design_flow) {
+                        let zone_flow = sizing_result
+                            .zone_design_airflow
+                            .get(zone_name)
+                            .copied()
+                            .unwrap_or(0.1);
+                        dd_box.design_flow = zone_flow.max(0.01);
+                        info!(
+                            "Autosized dual-duct box '{}' design_flow: {:.4} kg/s",
+                            dd_box.name, dd_box.design_flow
+                        );
                     }
                 }
             }
         }
-        for pl in &model.plant_loops {
-            for equip in &pl.supply_equipment {
-                let (name, sm) = match equip {
-                    openbse_io::input::PlantEquipmentInput::Boiler(b) => {
-                        (b.name.clone(), b.submeter.clone())
-                    }
-                    openbse_io::input::PlantEquipmentInput::Chiller(c) => {
-                        (c.name.clone(), c.submeter.clone())
-                    }
-                    openbse_io::input::PlantEquipmentInput::CoolingTower(t) => {
-                        (t.name.clone(), t.submeter.clone())
-                    }
-                    openbse_io::input::PlantEquipmentInput::Pump(p) => {
-                        (p.name.clone(), p.submeter.clone())
-                    }
-                    openbse_io::input::PlantEquipmentInput::HeatExchanger(_) => continue,
-                    openbse_io::input::PlantEquipmentInput::ThermalStorage(ts) => {
-                        (ts.name.clone(), ts.submeter.clone())
-                    }
-                    openbse_io::input::PlantEquipmentInput::ExternalPlant(e) => {
-                        (e.name.clone(), "General".to_string())
-                    }
-                };
-                comp_submeter.insert(name, sm);
-            }
-        }
+    }
 
-        for pump in model.dhw_systems.iter().filter_map(|d| d.pump.as_ref()) {
-            comp_submeter.insert(pump.name.clone(), pump.submeter.clone());
-        }
-
-        // ── Duct → ambient-zone map ───────────────────────────────────────────
-        // Maps each supply-duct component to the zone surrounding it, when that
-        // ambient is a real (modeled) zone rather than "outdoor"/"ground". Used
-        // to deposit duct conduction + leakage losses into that zone (#70).
-        let mut duct_ambient_zones: HashMap<String, String> = HashMap::new();
-        for al in &model.air_loops {
-            for equip in &al.equipment {
-                if let openbse_io::input::EquipmentInput::Duct(d) = equip {
-                    if d.ambient_zone != "outdoor" && d.ambient_zone != "ground" {
-                        duct_ambient_zones.insert(d.name.clone(), d.ambient_zone.clone());
-                    }
+    // ── Plant sizing (E+ Sizing:Plant, non-coincident) ──────────────────────
+    // Boilers, chillers, pumps, towers and heat exchangers marked `autosize`
+    // are sized from the coils just sized above. One that cannot be
+    // resolved is a severe error: the AUTOSIZE sentinel must never reach
+    // the simulation as a −99,999 W capacity.
+    if !model.plant_loops.is_empty() {
+        let sizing_inputs =
+            plant_sizing_inputs(&model, &graph, &radiant_panels, &comp_zone_multiplier);
+        match openbse_io::plant::size_plant(&model, &sizing_inputs) {
+            Ok(sizes) => {
+                apply_plant_sizes(&model, &mut graph, &sizes);
+                for w in size_water_coils(&model, &mut graph, &loop_infos, &water_coil_air) {
+                    warn!("{w}");
+                    validation.push_warning(w);
                 }
             }
-        }
-
-        // Override submeter for CRAC/CRAH loops → all components → "datacenter"
-        for al in &model.air_loops {
-            if al.system_type == Some(AirLoopSystemType::Crac)
-                || al.system_type == Some(AirLoopSystemType::Crah)
-            {
-                for equip in &al.equipment {
-                    comp_submeter.insert(equip.name().to_string(), "datacenter".to_string());
+            Err(errors) => {
+                for e in &errors {
+                    log::error!("{e}");
+                    validation.push_severe(e.clone());
                 }
-            }
-        }
-
-        if model.zones.iter().any(|z| z.data_center.is_some())
-            && !comp_submeter.values().any(|m| m == "datacenter")
-        {
-            validation.push_warning(
-                "Data centre zones are modelled, but no HVAC equipment is tagged \
-                 `submeter: datacenter`: the ASHRAE 90.4 MLC counts only tagged energy and is \
-                 not evaluated"
-                    .to_string(),
-            );
-        }
-
-        // ── 4a-3. Build component kind map for energy accounting ─────────────
-        let mut comp_kind_map: HashMap<String, ComponentKind> = HashMap::new();
-        for al in &model.air_loops {
-            for equip in &al.equipment {
-                comp_kind_map.insert(equip.name().to_string(), equip.component_kind());
-            }
-            for zt in &al.zone_terminals {
-                if let Some(ref terminal) = zt.terminal {
-                    match terminal {
-                        openbse_io::input::TerminalInput::VavBox(vav) => {
-                            comp_kind_map.insert(vav.name.clone(), ComponentKind::HeatingCoil);
-                        }
-                        openbse_io::input::TerminalInput::PfpBox(pfp) => {
-                            comp_kind_map.insert(pfp.name.clone(), ComponentKind::HeatingCoil);
-                        }
-                        openbse_io::input::TerminalInput::DualDuctBox(dd) => {
-                            comp_kind_map.insert(dd.name.clone(), ComponentKind::DualDuctBox);
-                        }
-                    }
-                }
-            }
-        }
-        for pl in &model.plant_loops {
-            for equip in &pl.supply_equipment {
-                comp_kind_map.insert(equip.name().to_string(), equip.component_kind());
-            }
-        }
-        // Override kind for CRAC/CRAH cooling coils
-        for al in &model.air_loops {
-            let dc_kind = match al.system_type {
-                Some(AirLoopSystemType::Crac) => Some(ComponentKind::Crac),
-                Some(AirLoopSystemType::Crah) => Some(ComponentKind::Crah),
-                _ => None,
-            };
-            if let Some(kind) = dc_kind {
-                for equip in &al.equipment {
-                    if let openbse_io::input::EquipmentInput::CoolingCoil(c) = equip {
-                        comp_kind_map.insert(c.name.clone(), kind);
-                    }
-                    if let openbse_io::input::EquipmentInput::CoolingCoilMultiSpeed(c) = equip {
-                        comp_kind_map.insert(c.name.clone(), kind);
-                    }
-                }
-            }
-        }
-
-        // DHW pumps
-        for dhw in &model.dhw_systems {
-            if let Some(ref pump) = dhw.pump {
-                comp_kind_map.insert(pump.name.clone(), ComponentKind::Pump);
-            }
-        }
-        // Exhaust fans (named "Exhaust Fan {zone_name}" in energy accounting)
-        for zone in &resolved_zones_for_oa {
-            comp_kind_map.insert(format!("Exhaust Fan {}", zone.name), ComponentKind::Fan);
-        }
-
-        // ── 4b. Build DHW systems ────────────────────────────────────────────
-        // For mains correlations that take their statistics from the weather file.
-        let mains_dry_bulb_stats = weather_data.dry_bulb_statistics();
-        // With no envelope, nothing else holds the model's schedules.
-        let hvac_only_schedules =
-            openbse_envelope::ScheduleManager::from_inputs(if envelope.is_none() {
-                model.schedules.clone()
-            } else {
-                Vec::new()
-            });
-        let mut dhw_systems: Vec<openbse_components::water_heater::WaterHeater> = model
-            .dhw_systems
-            .iter()
-            .map(|dhw_input| -> Result<_> {
-                use openbse_components::water_heater::{WaterHeater, WaterHeaterFuel};
-                let fuel = match dhw_input.water_heater.fuel_type.as_str() {
-                    "electric" | "Electric" => WaterHeaterFuel::Electric,
-                    "heat_pump" | "HeatPump" | "hpwh" => WaterHeaterFuel::HeatPump,
-                    _ => WaterHeaterFuel::Gas,
-                };
-                let mut wh = WaterHeater::new(
-                    &dhw_input.water_heater.name,
-                    fuel,
-                    dhw_input.water_heater.tank_volume,
-                    dhw_input.water_heater.capacity,
-                    dhw_input.water_heater.efficiency,
-                    dhw_input.water_heater.setpoint,
-                    dhw_input.water_heater.ua_standby,
-                );
-                wh.deadband = dhw_input.water_heater.deadband;
-                wh.parasitic_power = dhw_input.water_heater.parasitic_power;
-                wh.control_type = match dhw_input.water_heater.control_type.as_str() {
-                    "modulate" | "Modulate" => {
-                        openbse_components::water_heater::WaterHeaterControl::Modulate
-                    }
-                    _ => openbse_components::water_heater::WaterHeaterControl::OnOff,
-                };
-                let wh_input = &dhw_input.water_heater;
-                let named_curve = |name: &Option<String>, field: &str| -> Result<_> {
-                    name.as_ref()
-                        .map(|n| {
-                            model
-                                .performance_curves
-                                .iter()
-                                .find(|pc| pc.name() == n)
-                                .cloned()
-                                .with_context(|| {
-                                    format!(
-                                        "water heater '{}': {field} '{n}' not found in performance_curves",
-                                        wh_input.name
-                                    )
-                                })
-                        })
-                        .transpose()
-                };
-                if let Some(curve) = named_curve(&wh_input.capacity_curve, "capacity_curve")? {
-                    wh.hp_capacity_curve = curve;
-                }
-                if let Some(curve) = named_curve(&wh_input.cop_curve, "cop_curve")? {
-                    wh.hp_cop_curve = curve;
-                }
-                wh.hp_rated_shr = wh_input.rated_shr;
-                wh.hp_min_inlet_temp = wh_input.min_inlet_air_temp;
-                wh.backup_capacity = wh_input.backup_capacity;
-                Ok(wh)
-            })
-            .collect::<Result<_>>()?;
-        if !dhw_systems.is_empty() {
-            info!("DHW systems built: {}", dhw_systems.len());
-        }
-
-        // Build DHW circulation pumps from PumpInput (reusing the real Pump component)
-        let mut dhw_pumps: Vec<Option<openbse_components::pump::Pump>> = model
-            .dhw_systems
-            .iter()
-            .map(|dhw_input| {
-                dhw_input.pump.as_ref().map(|p| {
-                    // Autosize design flow to sum of peak draw rates [L/s → m³/s]
-                    let design_flow = if p.design_flow_rate.is_autosize() {
-                        dhw_input
-                            .loads
-                            .iter()
-                            .map(|l| l.peak_flow_rate / 1000.0)
-                            .sum()
-                    } else {
-                        p.design_flow_rate.to_f64()
-                    };
-                    p.build(design_flow)
-                })
-            })
-            .collect();
-
-        // (pump_names, humidifier_names, heat_recovery_names replaced by comp_kind_map above)
-
-        // ── 4c. Build radiant panels ──────────────────────────────────────────
-        // Radiant panels are zone-level equipment (not part of air loops).
-        // Water-source panels participate in plant loops as demand-side components.
-        // Electric panels compute output directly from thermostat mode.
-        let mut radiant_panels: Vec<openbse_components::radiant_panel::RadiantPanel> = model
-            .radiant_panels
-            .iter()
-            .map(|rp| {
-                use openbse_components::radiant_panel::{RadiantPanel, RadiantPanelSource};
-                use openbse_io::input::RadiantPanelSourceInput;
-                let source = match rp.source {
-                    RadiantPanelSourceInput::HotWater => RadiantPanelSource::HotWater,
-                    RadiantPanelSourceInput::ChilledWater => RadiantPanelSource::ChilledWater,
-                    RadiantPanelSourceInput::Electric => RadiantPanelSource::Electric,
-                };
-                let cap = rp.rated_capacity.to_f64();
-                let rf = rp.effective_radiant_fraction();
-                // Rated at, and starting from, its loop's design supply water.
-                let design_water = rp
-                    .plant_loop
-                    .as_deref()
-                    .and_then(|l| model.plant_loops.iter().find(|pl| pl.name == l))
-                    .map_or(0.0, |pl| pl.design_supply_temp);
-                RadiantPanel {
-                    name: rp.name.clone(),
-                    submeter: rp.submeter.clone(),
-                    zone: rp.zone.clone(),
-                    source,
-                    rated_capacity: cap,
-                    radiant_fraction: rf,
-                    ua: rp.ua,
-                    rated_water_temp: design_water,
-                    entering_water_temp: design_water,
-                    plr: 0.0,
-                    power: 0.0,
-                    thermal_output_to_zone: 0.0,
-                    convective_output: 0.0,
-                    radiant_output: 0.0,
-                }
-            })
-            .collect();
-        if !radiant_panels.is_empty() {
-            info!("Radiant panels built: {}", radiant_panels.len());
-        }
-
-        // ── 5. Set up simulation timing ─────────────────────────────────────────
-        let config = SimulationConfig {
-            timesteps_per_hour: model.simulation.timesteps_per_hour,
-            start_month: model.simulation.start_month,
-            start_day: model.simulation.start_day,
-            end_month: model.simulation.end_month,
-            end_day: model.simulation.end_day,
-        };
-
-        let days_in_months: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-        let dt = 3600.0 / config.timesteps_per_hour as f64;
-
-        let start_hour = day_of_year(config.start_month, config.start_day, &days_in_months) * 24;
-        let end_hour = (day_of_year(config.end_month, config.end_day, &days_in_months) + 1) * 24;
-        // Weather record N is used as hour N of the year, so the file must start
-        // on 1 January and reach the end of the run period. Trimming the run to
-        // a short file would silently drop the missing days.
-        if let Some(first) = weather_data.hours.first() {
-            if (first.month, first.day, first.hour) != (1, 1, 1) {
-                anyhow::bail!(
-                    "Weather file {} starts on {:02}/{:02} hour {}; it must start on 01/01 hour 1",
-                    weather_path.display(),
-                    first.month,
-                    first.day,
-                    first.hour
-                );
-            }
-        }
-        if end_hour as usize > weather_data.hours.len() {
-            let (last_month, last_day, last_hour) = weather_data
-                .hours
-                .last()
-                .map_or((0, 0, 0), |h| (h.month, h.day, h.hour));
-            anyhow::bail!(
-                "Weather file {} ends on {:02}/{:02} hour {} ({} hourly records), but the run \
-                 period ends on {:02}/{:02}. Use a weather file that covers the whole period \
-                 or shorten the run.",
-                weather_path.display(),
-                last_month,
-                last_day,
-                last_hour,
-                weather_data.hours.len(),
-                config.end_month,
-                config.end_day
-            );
-        }
-        let total_timesteps = (end_hour - start_hour) * config.timesteps_per_hour;
-
-        info!(
-            "Simulation: {}/{} to {}/{}, {} timesteps/hr, {} total timesteps",
-            config.start_month,
-            config.start_day,
-            config.end_month,
-            config.end_day,
-            config.timesteps_per_hour,
-            total_timesteps,
-        );
-
-        // Initialize envelope. Its warnings and errors go into the .err file
-        // with the validation diagnostics, so a run that failed or carries
-        // numerical warnings never reports "Errors: 0, Warnings: 0".
-        if let Some(ref mut env) = envelope {
-            let init = env.initialize(dt);
-            for w in &env.init_warnings {
-                validation.push_warning(w.clone());
-            }
-            if let Err(e) = &init {
-                validation.push_severe(e.clone());
-            }
-            if init.is_err() || !env.init_warnings.is_empty() {
                 if let Err(e) = std::fs::write(&err_path, validation.to_err_file()) {
                     warn!("Could not write error file {}: {}", err_path.display(), e);
                 }
+                anyhow::bail!(
+                    "Plant sizing failed: {} severe error(s). See {}",
+                    errors.len(),
+                    err_path.display()
+                );
             }
-            init.map_err(|e| anyhow::anyhow!("Failed to initialize envelope: {}", e))?;
+        }
+    }
+
+    // ── Terminal heating limits, after sizing ───────────────────────────────
+    // Without design days a box left to autosize its heating maximum takes
+    // E+'s 0.002032 m³/s per m² of floor area. Each loop then carries its
+    // boxes' heating limits, so the VAV controls give a heating zone the
+    // flow its box runs at.
+    {
+        let rho = site_standard_air_density(&model);
+        let floor_area: HashMap<&str, f64> = resolved_zones_for_oa
+            .iter()
+            .map(|z| (z.name.as_str(), z.floor_area))
+            .collect();
+        for li in &mut loop_infos {
+            for (zone_name, term_name) in &li.terminal_boxes {
+                let Some(idx) = graph.node_by_name(term_name) else {
+                    continue;
+                };
+                let GraphComponent::Air(comp) = graph.component_mut(idx) else {
+                    continue;
+                };
+                let area = floor_area.get(zone_name.as_str()).copied().unwrap_or(0.0);
+                comp.size_reheat_flow(0.002032 * area * rho);
+                if let (Some(heat_max), Some(t_max), Some(capacity)) = (
+                    comp.reheat_primary_air_flow(),
+                    comp.max_reheat_temp(),
+                    comp.nominal_capacity(),
+                ) {
+                    li.terminal_heating
+                        .insert(zone_name.clone(), (heat_max, t_max, capacity));
+                }
+            }
+        }
+    }
+
+    // ── Outdoor-air fractions after sizing ───────────────────────────────────
+    // An autosized fan's flow is known only now: the minimum fraction is the
+    // zones' requirement over it (0 when they state none), and DCV divides
+    // by the design flow.
+    for li in &mut loop_infos {
+        let fan_flow = li.component_names.iter().find_map(|cname| {
+            graph
+                .node_by_name(cname)
+                .and_then(|idx| match graph.component(idx) {
+                    GraphComponent::Air(comp) => comp.design_air_flow_rate(),
+                    _ => None,
+                })
+        });
+        let Some(flow_m3s) = fan_flow.filter(|&f| f > 0.0) else {
+            continue;
+        };
+        li.design_supply_flow = flow_m3s;
+        if li.explicit_min_oa || recirculates_only(li) || li.system_type == AirLoopSystemType::Doas
+        {
+            continue;
+        }
+        let required = li.zone_outdoor_air.values().sum::<f64>() / li.std_air_density;
+        let new_frac = (required / flow_m3s).clamp(0.0, 1.0);
+        if (new_frac - li.min_oa_fraction).abs() > 0.001 {
+            info!(
+                "Air loop '{}': OA fraction {:.1}% from the zones' outdoor air (after sizing)",
+                li.name,
+                new_frac * 100.0
+            );
+        }
+        li.min_oa_fraction = new_frac;
+    }
+
+    // Check if envelope uses ideal loads (ASHRAE 140 mode)
+    let uses_ideal_loads = envelope
+        .as_ref()
+        .map(|env| env.has_ideal_loads())
+        .unwrap_or(false);
+
+    // Ideal loads are per-zone: the envelope solve handles those zones on either
+    // path. The coupled path runs when anything else serves a zone (#191).
+    let has_other_hvac = !model.air_loops.is_empty()
+        || !model.vrf_systems.is_empty()
+        || !model.radiant_panels.is_empty();
+    let ideal_loads_only = uses_ideal_loads && !has_other_hvac;
+
+    if uses_ideal_loads {
+        info!("Ideal loads air system detected — envelope handles those zones directly");
+
+        // For summary report, use ideal loads setpoints if zone_groups don't specify
+        if let Some(ref env) = envelope {
+            for zone in &env.zones {
+                if let Some(ref il) = zone.input.ideal_loads {
+                    zone_heating_setpoints
+                        .entry(zone.input.name.clone())
+                        .or_insert(il.heating_setpoint);
+                    zone_cooling_setpoints
+                        .entry(zone.input.name.clone())
+                        .or_insert(il.cooling_setpoint);
+                }
+            }
+        }
+    }
+
+    // ── 6. Set up output writers ──────────────────────────────────────────
+    let mut output_writers: Vec<OutputWriter> = model
+        .outputs
+        .iter()
+        .map(|cfg| OutputWriter::new(cfg.clone()))
+        .collect();
+
+    let mut summary_report = if model.summary_report {
+        let mut report = SummaryReport::new();
+        report.set_unmet_tolerances(
+            model.simulation.unmet_heating_tolerance,
+            model.simulation.unmet_cooling_tolerance,
+        );
+        // Pass envelope area data for WWR reporting
+        if let Some(ref env) = envelope {
+            report.set_envelope_areas(env.envelope_areas.clone());
+            // Pass surface metadata for conduction summary
+            let surface_meta: Vec<_> = env
+                .surfaces
+                .iter()
+                .map(|s| {
+                    let boundary_str = match &s.input.boundary {
+                        openbse_envelope::surface::BoundaryCondition::Outdoor => {
+                            "outdoor".to_string()
+                        }
+                        openbse_envelope::surface::BoundaryCondition::Ground => {
+                            "ground".to_string()
+                        }
+                        openbse_envelope::surface::BoundaryCondition::Adiabatic => {
+                            "adiabatic".to_string()
+                        }
+                        openbse_envelope::surface::BoundaryCondition::Zone(z) => {
+                            format!("zone:{}", z)
+                        }
+                    };
+                    let type_str = match s.input.surface_type {
+                        openbse_envelope::surface::SurfaceType::Wall => "wall",
+                        openbse_envelope::surface::SurfaceType::Floor => "floor",
+                        openbse_envelope::surface::SurfaceType::Roof => "roof",
+                        openbse_envelope::surface::SurfaceType::Ceiling => "ceiling",
+                        openbse_envelope::surface::SurfaceType::Window => "window",
+                    };
+                    (
+                        s.input.name.clone(),
+                        s.input.zone.clone(),
+                        type_str.to_string(),
+                        s.net_area,
+                        s.is_window,
+                        boundary_str,
+                    )
+                })
+                .collect();
+            report.set_surface_metadata(surface_meta);
+
+            // Pass zone floor areas for W/m² calculations in loads summary
+            let zone_areas: std::collections::HashMap<String, f64> = env
+                .zones
+                .iter()
+                .map(|z| (z.input.name.clone(), z.input.floor_area))
+                .collect();
+            report.set_zone_areas(zone_areas);
+            report.set_zone_multipliers(zone_multipliers.clone());
+        }
+        if let Some(ref cz) = model.climate_zone {
+            report.set_climate_zone(cz.clone());
+        }
+        if let Some(r) = &standards_report {
+            report.set_standards_report(r.clone());
+        }
+        Some(report)
+    } else {
+        None
+    };
+
+    // Spatial comfort grid (#136): opt-in, and only meaningful with an envelope.
+    // Zones it can't grid are reported in the .err file; a grid with no
+    // zone at all stops the run before it starts.
+    let mut comfort_recorder = match (&model.comfort_grid, &envelope) {
+        (Some(cfg), Some(env)) => {
+            let recorder = openbse_io::comfort_grid::ComfortGridRecorder::new(cfg, env);
+            let (warnings, severe) = recorder.diagnostics(cfg);
+            for w in warnings {
+                validation.push_warning(w);
+            }
+            if let Some(e) = severe {
+                return Err(stop_on_severe(&mut validation, &err_path, vec![e]));
+            }
+            Some(recorder)
+        }
+        (Some(_), None) => {
+            return Err(stop_on_severe(
+                &mut validation,
+                &err_path,
+                vec![
+                    "comfort_grid needs zones and surfaces; the model has no envelope".to_string(),
+                ],
+            ));
+        }
+        _ => None,
+    };
+
+    info!(
+        "Output: {} custom file(s), summary report: {}",
+        output_writers.len(),
+        if summary_report.is_some() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+
+    // ── 6b. Build VRF systems ──────────────────────────────────────────────
+    use openbse_components::vrf::{VrfIndoorUnit, VrfOutdoorUnit};
+    let mut vrf_systems: Vec<(VrfOutdoorUnit, Vec<VrfIndoorUnit>)> = model
+        .vrf_systems
+        .iter()
+        .map(|sys| {
+            let ou_in = &sys.outdoor_unit;
+
+            // Resolve outdoor unit capacity: autosize sums all indoor unit capacities
+            let total_cool_cap: f64 = sys
+                .indoor_units
+                .iter()
+                .map(|iu| {
+                    if iu.cooling_capacity.is_autosize() {
+                        // A unit with no sizing result is a severe error below.
+                        vrf_zone_peak_cooling.get(&iu.zone).copied().unwrap_or(0.0)
+                    } else {
+                        iu.cooling_capacity.to_f64()
+                    }
+                })
+                .sum();
+            let total_heat_cap: f64 = sys
+                .indoor_units
+                .iter()
+                .map(|iu| {
+                    if iu.heating_capacity.is_autosize() {
+                        // A unit with no sizing result is a severe error below.
+                        vrf_zone_peak_heating.get(&iu.zone).copied().unwrap_or(0.0)
+                    } else {
+                        iu.heating_capacity.to_f64()
+                    }
+                })
+                .sum();
+
+            let rated_cool_cap = if ou_in.rated_cooling_capacity.is_autosize() {
+                total_cool_cap.max(1000.0)
+            } else {
+                ou_in.rated_cooling_capacity.to_f64()
+            };
+            let rated_heat_cap = if ou_in.rated_heating_capacity.is_autosize() {
+                total_heat_cap.max(1000.0)
+            } else {
+                ou_in.rated_heating_capacity.to_f64()
+            };
+
+            let mut odu = VrfOutdoorUnit::new(
+                &ou_in.name,
+                rated_cool_cap,
+                rated_heat_cap,
+                ou_in.rated_cooling_cop,
+                ou_in.rated_heating_cop,
+                ou_in.heat_recovery,
+            );
+            odu.submeter = ou_in.submeter.clone();
+
+            // Resolve performance curves by name
+            let resolve_curve = |name: &Option<String>| -> Option<openbse_components::performance_curve::PerformanceCurve> {
+                name.as_ref().and_then(|n| {
+                    model
+                        .performance_curves
+                        .iter()
+                        .find(|c| c.name() == n)
+                        .cloned()
+                })
+            };
+            odu.cooling_cap_ft = resolve_curve(&ou_in.cooling_cap_ft);
+            odu.cooling_eir_ft = resolve_curve(&ou_in.cooling_eir_ft);
+            odu.heating_cap_ft = resolve_curve(&ou_in.heating_cap_ft);
+            odu.heating_eir_ft = resolve_curve(&ou_in.heating_eir_ft);
+            odu.cooling_eir_fplr = resolve_curve(&ou_in.cooling_eir_fplr);
+            odu.heating_eir_fplr = resolve_curve(&ou_in.heating_eir_fplr);
+            odu.cooling_plf_fplr = resolve_curve(&ou_in.cooling_plf_fplr);
+            odu.heating_plf_fplr = resolve_curve(&ou_in.heating_plf_fplr);
+            odu.min_plr = ou_in.min_plr;
+
+            // An autosized indoor unit moves its zone's design flow, as E+
+            // sizes a VRF terminal unit's supply air flow from the zone's
+            // design flows, at the site's standard density (E+ StdRhoAir).
+            let site_std_rho = model
+                .design_days
+                .first()
+                .map_or(101_325.0, |dd| dd.pressure)
+                / (287.042 * 293.15);
+
+            let indoor_units: Vec<VrfIndoorUnit> = sys
+                .indoor_units
+                .iter()
+                .map(|iu_in| {
+                    let cool_cap = if iu_in.cooling_capacity.is_autosize() {
+                        vrf_zone_peak_cooling
+                            .get(&iu_in.zone)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .max(500.0)
+                    } else {
+                        iu_in.cooling_capacity.to_f64()
+                    };
+                    let heat_cap = if iu_in.heating_capacity.is_autosize() {
+                        vrf_zone_peak_heating
+                            .get(&iu_in.zone)
+                            .copied()
+                            .unwrap_or(0.0)
+                            .max(500.0)
+                    } else {
+                        iu_in.heating_capacity.to_f64()
+                    };
+                    let airflow = if iu_in.rated_airflow.is_autosize() {
+                        vrf_zone_design_flow
+                            .get(&iu_in.zone)
+                            .map_or(0.0, |m| m / site_std_rho)
+                    } else {
+                        iu_in.rated_airflow.to_f64()
+                    };
+                    let mut iu =
+                        VrfIndoorUnit::new(&iu_in.name, &iu_in.zone, cool_cap, heat_cap, airflow);
+                    iu.submeter = iu_in.submeter.clone();
+                    iu.cooling_supply_temp = iu_in.cooling_supply_temp;
+                    iu.heating_supply_temp = iu_in.heating_supply_temp;
+                    iu
+                })
+                .collect();
+
+            info!(
+                "VRF system '{}': outdoor unit '{}' ({:.1} kW cool / {:.1} kW heat), {} indoor units",
+                sys.name,
+                odu.name,
+                rated_cool_cap / 1000.0,
+                rated_heat_cap / 1000.0,
+                indoor_units.len()
+            );
+
+            (odu, indoor_units)
+        })
+        .collect();
+
+    // Register VRF component names in submeter and kind maps
+    for sys in &model.vrf_systems {
+        comp_submeter.insert(
+            sys.outdoor_unit.name.clone(),
+            sys.outdoor_unit.submeter.clone(),
+        );
+        comp_kind_map.insert(sys.outdoor_unit.name.clone(), ComponentKind::VrfOutdoor);
+        for iu in &sys.indoor_units {
+            comp_submeter.insert(iu.name.clone(), iu.submeter.clone());
+            comp_kind_map.insert(iu.name.clone(), ComponentKind::VrfIndoor);
+        }
+    }
+
+    // ── 6c. Stop on autosize inputs that sizing never resolved ─────────────
+    let never_sized = autosize_check::unsized_autosize_errors(
+        &model,
+        &graph,
+        &loop_infos,
+        &autosize_check::SizedValues {
+            zone_design_flows: &zone_design_flows,
+            zone_peak_cooling: &vrf_zone_peak_cooling,
+            zone_peak_heating: &vrf_zone_peak_heating,
+            zone_sized_flows: &vrf_zone_design_flow,
+        },
+        autosize_check::AirSizing::new(!model.design_days.is_empty(), envelope.is_some()),
+    );
+    if !never_sized.is_empty() {
+        return Err(stop_on_severe(&mut validation, &err_path, never_sized));
+    }
+    for w in sizing_checks::dx_flow_per_capacity_warnings(&graph) {
+        warn!("{w}");
+        validation.push_warning(w);
+    }
+
+    // ── 7. Run the simulation loop ──────────────────────────────────────────
+    info!("Starting simulation...");
+    let mut results: Vec<TimestepResult> = Vec::with_capacity(total_timesteps as usize);
+    let mut sim_time = start_hour as f64 * 3600.0;
+
+    // Night-cycle timers: per-loop remaining ON time [seconds].
+    //
+    // E+ AvailabilityManager:NightCycle uses cycling_run_time = 1800 s (30 min).
+    // Once night-cycle triggers, the system stays ON for this duration before
+    // rechecking. This prevents destructive ON/OFF oscillation at sub-hourly
+    // timesteps where the system would heat the zone above the trigger point,
+    // turn off, let the zone crash, and repeat — wasting energy recharging
+    // thermal mass each cycle.
+    let mut nightcycle_timers: HashMap<String, f64> = HashMap::new();
+    // Air each zone last returned to loops that carry lighting
+    // return-air heat [kg/s] (#51), carried over between timesteps.
+    let mut return_air_flows: HashMap<String, f64> = HashMap::new();
+
+    // ── Pre-compute plant loop simulation order (topological sort) ──────────
+    //
+    // Build a dependency graph from inter-loop references:
+    // - HeatExchanger source_loop: the demand loop simulates first
+    // - Chiller condenser_plant_loop: CHW loop must simulate first
+    // - Chiller heat_recovery plant_loop: CHW loop must simulate first
+    //
+    // Each edge runs from the loop that puts heat into another to that
+    // loop, so a waterside economizer and its chiller both point from the
+    // chilled-water loop to the condenser loop. A loop left in a cycle
+    // runs in input order and sees the other's heat a pass late.
+
+    let plant_loop_order: Vec<usize> = if model.plant_loops.is_empty() {
+        vec![]
+    } else {
+        let loop_indices: HashMap<&str, usize> = model
+            .plant_loops
+            .iter()
+            .enumerate()
+            .map(|(i, pl)| (pl.name.as_str(), i))
+            .collect();
+
+        let n = model.plant_loops.len();
+        let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
+        let mut in_degree: Vec<usize> = vec![0; n];
+
+        for (i, pl) in model.plant_loops.iter().enumerate() {
+            for eq in &pl.supply_equipment {
+                // HX: the demand loop runs first, so the heat it moves is
+                // load on its source loop, as a chiller's on its condenser loop
+                if let openbse_io::input::PlantEquipmentInput::HeatExchanger(hx) = eq {
+                    if let Some(&src_idx) = loop_indices.get(hx.source_loop.as_str()) {
+                        adj[i].push(src_idx);
+                        in_degree[src_idx] += 1;
+                    }
+                }
+                // Chiller with condenser loop: CHW loop simulates before condenser
+                if let openbse_io::input::PlantEquipmentInput::Chiller(c) = eq {
+                    if let Some(ref cdl) = c.condenser_plant_loop {
+                        if let Some(&cond_idx) = loop_indices.get(cdl.as_str()) {
+                            adj[i].push(cond_idx);
+                            in_degree[cond_idx] += 1;
+                        }
+                    }
+                    // Heat recovery: the chiller runs before the loop
+                    // it heats, so that loop's boilers see the credit.
+                    if let Some(hr_idx) = c
+                        .heat_recovery
+                        .as_ref()
+                        .and_then(|hr| loop_indices.get(hr.plant_loop.as_str()))
+                    {
+                        if *hr_idx != i {
+                            adj[i].push(*hr_idx);
+                            in_degree[*hr_idx] += 1;
+                        }
+                    }
+                }
+            }
         }
 
-        let output_dir = output_dir.as_path();
+        // Kahn's algorithm
+        let mut queue: VecDeque<usize> = in_degree
+            .iter()
+            .enumerate()
+            .filter(|(_, &d)| d == 0)
+            .map(|(i, _)| i)
+            .collect();
+        let mut sorted: Vec<usize> = Vec::with_capacity(n);
+        while let Some(node) = queue.pop_front() {
+            sorted.push(node);
+            for &dep in &adj[node] {
+                in_degree[dep] -= 1;
+                if in_degree[dep] == 0 {
+                    queue.push_back(dep);
+                }
+            }
+        }
 
-        // Still needed for the has-external-HVAC check below.
-        let resolved_thermostats = resolve_thermostats(&model);
+        // If cycle detected, append remaining loops (they'll use lag-one-timestep)
+        if sorted.len() < n {
+            warn!("Plant loop dependency cycle detected — using lag-one-timestep for cyclic loops");
+            for i in 0..n {
+                if !sorted.contains(&i) {
+                    sorted.push(i);
+                }
+            }
+        }
 
-        // Gather zone setpoints from the controls framework.
-        //
-        // The openbse-controls layer is the single source of truth for zone
-        // setpoints: the ZoneThermostat controllers built from the model emit
-        // SetZoneSetpoints actions, which we fold into the per-zone maps consumed
-        // by the HVAC engine (`simulate_all_loops`). This makes the controls
-        // crate live on the simulation path (issue #75) and is behavior-
-        // preserving — the emitted setpoints are exactly the resolved-thermostat
-        // values that previously populated these maps directly.
-        //
-        // The thermostat setpoints are static, so the controllers are evaluated
-        // once here. Per-timestep evaluation at the predictor step (needed for
-        // schedule-varying or sensed-state setpoints) belongs with the dynamic
-        // controls work in the #75 follow-up, where it changes behavior and can
-        // be validated on its own.
-        let mut zone_heating_setpoints: HashMap<String, f64> = HashMap::new();
-        let mut zone_cooling_setpoints: HashMap<String, f64> = HashMap::new();
-        let mut zone_unocc_heating_setpoints: HashMap<String, f64> = HashMap::new();
-        let mut zone_unocc_cooling_setpoints: HashMap<String, f64> = HashMap::new();
-        let mut zone_design_flows: HashMap<String, f64> = HashMap::new();
+        if sorted.len() > 1 {
+            let order_names: Vec<&str> = sorted
+                .iter()
+                .map(|&i| model.plant_loops[i].name.as_str())
+                .collect();
+            info!("Plant loop simulation order: {:?}", order_names);
+        }
 
+        sorted
+    };
+
+    // Water coils and reheat terminals loading each plant loop.
+    let plant_coil_demands = openbse_io::plant::air_side_demands_by_loop(&model);
+
+    // Run-time energy-conservation and sanity checks (#160), reported
+    // in the `.err` file once the run ends.
+    let mut checks = run_checks::RunChecks::new(&plant_coil_demands);
+    if let Some(ref mut env) = envelope {
+        checks.envelope("sizing", env.diagnostics.take());
+    }
+
+    // Persistent supply conditions for lag-one-timestep cycle breaking.
+    // Stores each loop's supply temperature and mass flow so downstream
+    // loops (or cyclic dependencies) can read previous-timestep values.
+    let mut loop_supply_conditions: HashMap<String, (f64, f64)> = HashMap::new();
+
+    // Water coils and reheat terminals each plant loop feeds, and the most
+    // water its pumps move [kg/s] (pumps on a loop run in series).
+    let water_feeds: Vec<(usize, petgraph::graph::NodeIndex)> = model
+        .plant_loops
+        .iter()
+        .enumerate()
+        .flat_map(|(i, pl)| {
+            plant_coil_demands[&pl.name]
+                .iter()
+                .filter_map(|n| graph.node_by_name(n))
+                .filter(|&idx| {
+                    matches!(graph.component(idx),
+                        GraphComponent::Air(c) if c.design_water_flow().is_some())
+                })
+                .map(move |idx| (i, idx))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // The most water the coils' pumps can move [kg/s]: a decoupled loop's
+    // coils are served by its demand-side pumps alone.
+    let pump_flow_limit: Vec<Option<f64>> = model
+        .plant_loops
+        .iter()
+        .map(|pl| {
+            let rho = openbse_psychrometrics::water_rho(pl.water_conversion_temp());
+            let decoupled = loop_is_decoupled(pl);
+            pl.supply_equipment
+                .iter()
+                .filter(|eq| match eq {
+                    openbse_io::input::PlantEquipmentInput::Pump(p) => {
+                        !decoupled || p.loop_side == openbse_io::input::PumpLoopSide::Demand
+                    }
+                    _ => false,
+                })
+                .filter_map(|eq| match graph.component(graph.node_by_name(eq.name())?) {
+                    GraphComponent::Plant(p) => p.design_water_flow_rate(),
+                    _ => None,
+                })
+                .map(|v| v * rho)
+                .reduce(f64::min)
+        })
+        .collect();
+    // Each loop's supply-side pumps, for the water its supply side carries.
+    let supply_pumps: Vec<Vec<SupplyPump>> = model
+        .plant_loops
+        .iter()
+        .map(|pl| {
+            let rho = openbse_psychrometrics::water_rho(pl.water_conversion_temp());
+            pl.supply_equipment
+                .iter()
+                .filter_map(|eq| match eq {
+                    openbse_io::input::PlantEquipmentInput::Pump(p)
+                        if p.loop_side == openbse_io::input::PumpLoopSide::Supply =>
+                    {
+                        let design = match graph.component(graph.node_by_name(&p.name)?) {
+                            GraphComponent::Plant(c) => c.design_water_flow_rate()?,
+                            _ => return None,
+                        };
+                        Some(SupplyPump {
+                            constant_speed: p.pump_type
+                                == openbse_io::input::PumpTypeInput::ConstantSpeed,
+                            design_mass_flow: design * rho,
+                            num_pumps: p.num_pumps,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    // Each loop's supply temperature below (heating) or above (cooling)
+    // its setpoint when its equipment falls short [K], and the share of
+    // their design water its coils may draw when its pumps cannot move it.
+    let mut plant_supply_offset = vec![0.0_f64; model.plant_loops.len()];
+    // Each loop's supply-side (return, supply) water temperature, `None`
+    // without flow: as last solved, and as at the end of the previous
+    // timestep, which a return-temperature reset reads (E+ setpoint
+    // managers run on the last timestep's node values).
+    let mut plant_loop_temps: Vec<Option<(f64, f64)>> = vec![None; model.plant_loops.len()];
+    let mut plant_reset_temps: Vec<Option<(f64, f64)>> = vec![None; model.plant_loops.len()];
+    let mut plant_flow_scale = vec![1.0_f64; model.plant_loops.len()];
+
+    // ── Warmup: repeat the run period's first week until the zones settle ──
+    //
+    // Without warmup, zones start at outdoor air conditions but surfaces (especially ground
+    // slabs) haven't equilibrated: they cool rapidly, creating enormous heat
+    // losses that persist for weeks. The repeat runs the whole timestep below,
+    // so every system that sets zone conditions acts as it will in the run;
+    // only the results are held back. A run starting in the year's last week
+    // warms up on that last week.
+    let weather_len = weather_data.hours.len() as u32;
+    let warmup_hours = (warmup::WARMUP_DAYS as u32 * 24).min(weather_len);
+    let warmup_start_hour = start_hour.min(weather_len - warmup_hours);
+    let mut warmup_tracker = envelope.as_ref().map(|env| {
+        info!(
+            "Running warmup (up to {} days)...",
+            warmup::MAX_WARMUP_CYCLES as usize * warmup::WARMUP_DAYS
+        );
+        warmup::WarmupTracker::new(env.zones.iter().map(|z| z.input.name.clone()).collect())
+    });
+    let mut warmup_hour = 0_u32;
+    let mut next_run_hour = start_hour;
+    // Zone air starts at the outdoor air conditions of the first warm-up
+    // hour (ASHRAE 140-2023 Section 5.1.1).
+    if let Some(ref mut env) = envelope {
+        if let Some(first) = weather_data.hours.get(warmup_start_hour as usize) {
+            env.initialize_zone_air_from_outdoor(first);
+        }
+    }
+
+    // Precompute sunlit fractions for the entire simulation period (Suncast-style).
+    // Uses Rayon to parallelize the expensive polygon-clipping shadow calculations
+    // across all timesteps, then caches results for O(1) lookup during the annual loop.
+    // Results are saved to a .solar file next to the results CSV and reloaded on
+    // subsequent runs if the geometry fingerprint matches (avoids recomputing when
+    // only schedules/setpoints/HVAC parameters change).
+    let solar_cache_path = output_dir.join(format!("{}.solar", input_stem));
+    if let Some(ref mut env) = envelope {
+        env.precompute_solar(
+            &weather_data.hours,
+            config.timesteps_per_hour,
+            warmup_start_hour.min(start_hour) as usize,
+            end_hour.max(warmup_start_hour + warmup_hours) as usize,
+            Some(&solar_cache_path),
+        );
+    }
+
+    let month_names = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut last_progress_day = 0u32;
+    // Heat (sensible, latent) [W] that water heaters put into their ambient
+    // zones last timestep: tank standby losses, less what a heat pump's
+    // evaporator draws from the air (#61). Applied with a one-step lag, as
+    // the DHW systems are simulated after the zone heat balance.
+    let mut dhw_zone_gains: HashMap<String, (f64, f64)> = HashMap::new();
+
+    loop {
+        // End of a warmup repeat: go round again, or start the run period.
+        if warmup_hour == warmup_hours {
+            if let (Some(tracker), Some(env)) = (&mut warmup_tracker, &mut envelope) {
+                let misses = tracker.end_cycle();
+                let cycles = tracker.cycles();
+                info!(
+                    "Warmup repeat {cycles}/{}: {} day(s) not settled",
+                    warmup::MAX_WARMUP_CYCLES,
+                    misses.len()
+                );
+                let finished = misses.is_empty() || cycles == warmup::MAX_WARMUP_CYCLES;
+                if !finished {
+                    warmup_hour = 0;
+                } else {
+                    if let Some(miss) = misses.first() {
+                        validation.push_warning(format!(
+                            "Warmup did not converge in {} days: {} zone-day(s) still                                  changing, e.g. zone '{}' day {}: {}. The run starts from an                                  unsettled state.",
+                            cycles as usize * warmup::WARMUP_DAYS,
+                            misses.len(),
+                            miss.zone,
+                            miss.day,
+                            miss.detail,
+                        ));
+                    } else {
+                        info!(
+                            "Warmup converged after {} days",
+                            cycles as usize * warmup::WARMUP_DAYS
+                        );
+                    }
+                    // BDF3 with temp_prev2/3 left over from warmup can diverge
+                    // in the first steps of the run; restart from this state.
+                    env.reset_bdf_history_to_current();
+                    env.reset_diagnostic_accumulators();
+                    checks.envelope("warmup", env.diagnostics.take());
+                    sim_time = start_hour as f64 * 3600.0;
+                    nightcycle_timers.clear();
+                    warmup_tracker = None;
+                    info!("Starting main simulation...");
+                }
+            }
+        }
+        let in_warmup = warmup_tracker.is_some();
+        graph.set_warmup(in_warmup);
+        let hour_idx = if in_warmup {
+            warmup_hour += 1;
+            warmup_start_hour + warmup_hour - 1
+        } else {
+            if next_run_hour == end_hour {
+                break;
+            }
+            next_run_hour += 1;
+            next_run_hour - 1
+        };
+        let weather_hour = &weather_data.hours[hour_idx as usize];
+        // Previous hour for sub-hourly interpolation (wraps to last hour of year)
+        let prev_hour_idx = if hour_idx > 0 {
+            hour_idx - 1
+        } else {
+            weather_data.hours.len() as u32 - 1
+        };
+        let prev_weather = &weather_data.hours[prev_hour_idx as usize];
+        let next_hour_idx = (hour_idx as usize + 1) % weather_data.hours.len();
+        let next_weather = &weather_data.hours[next_hour_idx];
+        let (month, day) = month_day_from_hour(hour_idx, &days_in_months);
+        let hour = (hour_idx % 24) + 1;
+
+        // Daylight saving: on a DST day schedules read one clock hour
+        // later (E+ getHrTsVal, hr + DSTIndicator); hour 24 reads the next
+        // day's hour 1 with that day's type and date.
+        if let (Some((dst_start, dst_end)), Some(env)) = (daylight_saving_days, envelope.as_mut()) {
+            let year_hours = weather_data.hours.len() as u32;
+            let today = (hour_idx % year_hours) / 24 + 1;
+            let (next_month, next_day) =
+                month_day_from_hour((hour_idx + 24) % year_hours, &days_in_months);
+            let shift = openbse_envelope::DaylightSavingShift {
+                active: openbse_envelope::in_daylight_saving(today, dst_start, dst_end),
+                next_day_type: env.schedule_day_type(next_month, next_day),
+                next_day_of_year: (today % 365) + 1,
+            };
+            env.schedule_manager.set_daylight_saving(shift);
+        }
+
+        // Log progress every 7 simulated days
+        let abs_day = hour_idx / 24;
+        if !in_warmup
+            && (abs_day >= last_progress_day + 7 || (abs_day == start_hour / 24 && hour == 1))
         {
-            use openbse_controls::state::{ControlAction, SystemState};
+            let completed = hour_idx - start_hour;
+            let total = end_hour - start_hour;
+            let pct = if total > 0 {
+                completed as f64 / total as f64 * 100.0
+            } else {
+                0.0
+            };
+            info!(
+                "Simulating {} {} ... ({:.0}%)",
+                month_names[(month - 1) as usize],
+                day,
+                pct
+            );
+            last_progress_day = abs_day;
+        }
 
-            // SetZoneSetpoints is independent of sensed state, so trivial seeds
-            // are sufficient to extract the setpoints from each controller.
-            let seed_air = openbse_psychrometrics::MoistAirState::from_tdb_rh(20.0, 0.5, 101325.0);
-            let seed_state = SystemState::new(seed_air);
-            let seed_ctx = SimulationContext {
+        for sub in 1..=config.timesteps_per_hour {
+            let interp_weather = weather_hour.at_timestep(
+                prev_weather,
+                next_weather,
+                sub,
+                config.timesteps_per_hour,
+            );
+            let outdoor_air = interp_weather.to_air_state();
+
+            let ctx = SimulationContext {
                 timestep: TimeStep {
-                    month: config.start_month,
-                    day: config.start_day,
-                    hour: 1,
-                    sub_hour: 1,
+                    month,
+                    day,
+                    hour,
+                    sub_hour: sub,
                     timesteps_per_hour: config.timesteps_per_hour,
-                    sim_time_s: 0.0,
+                    sim_time_s: sim_time,
                     dt,
                 },
-                outdoor_air: seed_air,
+                outdoor_air,
                 day_type: DayType::WeatherDay,
                 is_sizing: false,
                 sizing_internal_gains: SizingInternalGains::Full,
             };
 
-            let mut unapplied_controls = 0usize;
-            for controller in controllers.iter_mut() {
-                controller.update(&seed_state, &seed_ctx);
-                for action in controller.actions() {
-                    match action {
-                        ControlAction::SetZoneSetpoints {
-                            zone,
-                            heating_setpoint,
-                            cooling_setpoint,
-                            unoccupied_heating_setpoint,
-                            unoccupied_cooling_setpoint,
-                        } => {
-                            zone_heating_setpoints.insert(zone.clone(), *heating_setpoint);
-                            zone_cooling_setpoints.insert(zone.clone(), *cooling_setpoint);
-                            zone_unocc_heating_setpoints
-                                .insert(zone.clone(), *unoccupied_heating_setpoint);
-                            zone_unocc_cooling_setpoints
-                                .insert(zone.clone(), *unoccupied_cooling_setpoint);
-                        }
-                        // SetpointController / PlantLoopSetpoint actions from the
-                        // `controls:` block. Honored in HVAC-only mode (see the
-                        // ControlSignals built later) but inert on the coupled
-                        // envelope+HVAC path pending the #75 follow-up.
-                        _ => unapplied_controls += 1,
-                    }
-                }
-            }
-
-            if unapplied_controls > 0 && envelope.is_some() {
-                warn!(
-                    "{} explicit `controls:` action(s) parsed but not applied on the coupled \
-                     envelope+HVAC path (setpoint managers / plant-loop setpoints); they take \
-                     effect only in HVAC-only mode. See issue #75.",
-                    unapplied_controls
-                );
-            }
-        }
-
-        // Per-zone setpoint schedules (e.g. night setback). Empty for zones
-        // without a schedule.
-        let mut zone_sp_schedule = ZoneSetpointSchedules::default();
-        for tstat in &resolved_thermostats {
-            for zone_name in &tstat.zones {
-                if !tstat.thermostat_schedule.is_empty() {
-                    zone_sp_schedule
-                        .entries
-                        .insert(zone_name.clone(), tstat.thermostat_schedule.clone());
-                }
-                if tstat.heating_setpoint_schedule.is_some()
-                    || tstat.cooling_setpoint_schedule.is_some()
-                {
-                    zone_sp_schedule.named.insert(
-                        zone_name.clone(),
-                        (
-                            tstat.heating_setpoint_schedule.clone(),
-                            tstat.cooling_setpoint_schedule.clone(),
-                        ),
-                    );
-                }
-            }
-        }
-
-        // Gather design zone flows from air loop controls (not thermostats).
-        // Each air loop's controls.design_zone_flow applies to all zones it
-        // serves, EXCEPT a zone whose VAV terminal box declares an explicit
-        // max_air_flow — that per-zone design flow takes precedence (multi-zone
-        // reheat systems give each zone its own design airflow).
-        for al in &model.air_loops {
-            let flow = al.controls.design_zone_flow.to_f64();
-            for zc in &al.zone_terminals {
-                let zone_flow = match &zc.terminal {
-                    Some(openbse_io::input::TerminalInput::VavBox(vb)) => {
-                        let mx = vb.max_air_flow.to_f64();
-                        if mx > 0.0 {
-                            mx
-                        } else {
-                            flow
-                        }
-                    }
-                    _ => flow,
-                };
-                zone_design_flows.insert(zc.zone.clone(), zone_flow);
-            }
-        }
-
-        // Build OA handling flags for sizing: zones served by HVAC with
-        // min_oa_fraction=0 (e.g. PTAC with separate ERV) have zone OA flowing
-        // directly, so sizing must include that OA load.
-        let sizing_oa_handled = zones_with_hvac_outdoor_air(&loop_infos);
-
-        // ── Design Day Sizing Run ──────────────────────────────────────────
-        // Two-stage ASHRAE-compliant sizing:
-        //   Stage 1: Zone sizing — peak loads per zone from ALL design days
-        //   Stage 2: System sizing — coincident peak system loads
-        // Zone peak loads for VRF autosizing (populated during sizing, used after)
-        let mut vrf_zone_peak_heating: HashMap<String, f64> = HashMap::new();
-        let mut vrf_zone_peak_cooling: HashMap<String, f64> = HashMap::new();
-        let mut vrf_zone_design_flow: HashMap<String, f64> = HashMap::new();
-        // Air each water coil sees at its design point, for its water side.
-        let mut water_coil_air: HashMap<String, WaterCoilAir> = HashMap::new();
-        if !model.design_days.is_empty() {
             if let Some(ref mut env) = envelope {
-                let latitude = weather_data.location.latitude;
-                let zone_supply_temps = zone_design_supply_temps(&loop_infos, &model.vrf_systems);
-                let zone_supply_humidity =
-                    zone_design_supply_humidity(&loop_infos, &model.air_loops);
-                // Zones whose lighting return-air heat goes to the return, not
-                // into the zone load (E+ `CalcZoneLeavingConditions`).
-                let return_air_zones: HashSet<String> = loop_infos
-                    .iter()
-                    .filter(|li| li.carries_return_air_heat())
-                    .flat_map(|li| li.served_zones.iter().cloned())
-                    .collect();
+                let t_outdoor = interp_weather.dry_bulb;
 
-                let sizing_result = openbse_io::sizing::run_sizing(
-                    env,
-                    &model.design_days,
-                    &resolved_thermostats,
-                    latitude,
-                    &weather_data.hours,
-                    output_dir,
-                    &input_stem,
-                    &zone_supply_temps,
-                    &zone_supply_humidity,
-                    &return_air_zones,
-                    model.simulation.heating_sizing_factor,
-                    model.simulation.cooling_sizing_factor,
-                    &sizing_oa_handled,
-                    model.simulation.timesteps_per_hour,
-                    model.simulation.sizing_fan_delta_t,
-                    model.simulation.auto_cooling_design_days,
-                    model.simulation.averaging_window() as usize,
-                );
-
-                // Store zone peaks for VRF autosizing
-                vrf_zone_peak_heating = sizing_result.zone_peak_heating.clone();
-                vrf_zone_peak_cooling = sizing_result.zone_peak_cooling.clone();
-                vrf_zone_design_flow = sizing_result.zone_design_airflow.clone();
-
-                // Apply sized zone airflows (override design_zone_flow).
-                for (zone_name, &flow) in &sizing_result.zone_design_airflow {
-                    zone_design_flows.insert(zone_name.clone(), flow);
-                }
-
-                // Apply sized capacities to HVAC components.
-                //
-                // Every loop type goes through the same routine (#229), differing
-                // only in its flow, outdoor air and coil outlet temperatures.
-                use openbse_core::types::is_autosize;
-
-                let air_density = site_standard_air_density(&model);
-                let mut loop_comp_sizing: HashMap<String, LoopCoilSizing> = HashMap::new();
-
-                for li in &loop_infos {
-                    let fan_flow = li.fan_names.iter().find_map(|f| {
-                        let idx = graph.node_by_name(f)?;
-                        match graph.component(idx) {
-                            GraphComponent::Air(comp) => comp.design_air_flow_rate(),
-                            _ => None,
-                        }
-                    });
-                    let controls = model.air_loops.iter().find(|al| al.name == li.name);
-                    let design = size_air_loop(
-                        li,
-                        controls,
-                        fan_flow,
-                        air_density,
-                        &zone_design_flows,
-                        &sizing_result.zone_sizing,
-                    );
-                    for comp_name in &li.component_names {
-                        loop_comp_sizing.insert(comp_name.clone(), design);
-                        let air = match li.component_kinds.get(comp_name) {
-                            Some(ComponentKind::HeatingCoil) => {
-                                design.heat_air.map(|(m, t)| WaterCoilAir {
-                                    flow: Some(m),
-                                    inlet: (t, 0.008),
-                                })
-                            }
-                            Some(ComponentKind::CoolingCoil) => {
-                                design.cool_air.map(|(m, inlet)| WaterCoilAir {
-                                    flow: Some(m),
-                                    inlet,
-                                })
-                            }
-                            _ => None,
-                        };
-                        if let Some(air) = air {
-                            water_coil_air.insert(comp_name.clone(), air);
-                        }
-                    }
-                    // Terminals reheat the loop's cooling supply air.
-                    for term_name in li.terminal_boxes.values() {
-                        water_coil_air.insert(
-                            term_name.clone(),
-                            WaterCoilAir {
-                                flow: None,
-                                inlet: (li.cooling_supply_temp, 0.008),
-                            },
+                // Build HVAC conditions and solve envelope
+                let has_external_hvac = !resolved_thermostats.is_empty();
+                // For the run-time checks (#160), from the last HVAC iteration:
+                // each plant loop's (demand, delivered), each zone's HVAC heat
+                // (sent, received), and (converged, worst zone and change).
+                let mut step_plant: Vec<(String, f64, f64)> = Vec::new();
+                let mut step_delivery: Vec<(String, f64, f64)> = Vec::new();
+                let mut step_convergence: Option<(bool, Option<(String, f64)>)> = None;
+                let (env_result, hvac_result) = if ideal_loads_only || !has_external_hvac {
+                    // ═══════════════════════════════════════════════════════
+                    // IDEAL LOADS or FREE-FLOAT MODE
+                    // ═══════════════════════════════════════════════════════
+                    // Blind control (#104) — shared helper with coupled path (#108)
+                    {
+                        let doy_b = ctx.timestep.day_of_year();
+                        let sh_b = openbse_envelope::solar::local_solar_hour(
+                            ctx.timestep.sun_hour(),
+                            env.time_zone,
+                            env.longitude,
+                            doy_b,
+                        );
+                        let sol_alt_b =
+                            openbse_envelope::solar::solar_position(doy_b, sh_b, env.latitude)
+                                .altitude;
+                        let zone_temps_b: HashMap<String, f64> = env
+                            .zones
+                            .iter()
+                            .map(|z| (z.input.name.clone(), z.temp))
+                            .collect();
+                        evaluate_blind_control(
+                            &mut env.surfaces,
+                            &env.window_constructions,
+                            &zone_temps_b,
+                            interp_weather.direct_normal_rad,
+                            sol_alt_b,
                         );
                     }
-                }
+                    let mut hvac_conds = ZoneHvacConditions::default();
+                    add_zone_gains(&mut hvac_conds, &dhw_zone_gains);
+                    let env_result = env.solve_timestep(&ctx, &interp_weather, &hvac_conds);
+                    // BDF history update happens once below, outside
+                    // this if/else — do NOT call it here too.
 
-                for comp in graph.air_components_mut() {
-                    let name = comp.name().to_string();
-                    let kind = comp.component_kind();
-
-                    // Only autosize components that belong to an air loop's equipment list.
-                    // Terminal boxes (VAV boxes, PFP boxes) are handled separately below
-                    // with zone-specific sizing. Without this guard, terminal boxes would
-                    // get the full system flow/capacity from the unwrap_or default, then
-                    // the terminal-specific sizing would skip them (no longer autosize).
-                    let Some(&design) = loop_comp_sizing.get(&name) else {
-                        continue; // Skip terminal boxes and other non-loop components
-                    };
-                    let (loop_flow, loop_heat, loop_cool) =
-                        (design.volume_flow, design.heating, design.cooling);
-
-                    // Autosize fan flow rate
-                    if let Some(_flow) = comp.design_air_flow_rate() {
-                        // Fan has a non-autosize value — skip
-                    } else {
-                        comp.set_design_air_flow_rate(loop_flow);
-                        info!("Autosized '{}' flow rate: {:.4} m³/s", name, loop_flow);
-                    }
-
-                    // Autosize coil capacities (dispatch on ComponentKind —
-                    // name-substring matching silently missed unconventional
-                    // coil names; see code review CR-1)
-                    if matches!(kind, ComponentKind::HeatingCoil) {
-                        if let Some(cap) = comp.nominal_capacity() {
-                            if is_autosize(cap) {
-                                comp.set_nominal_capacity(loop_heat);
-                                info!(
-                                    "Autosized '{}' capacity: {:.0} W ({:.1} kW)",
-                                    name,
-                                    loop_heat,
-                                    loop_heat / 1000.0
-                                );
-                            }
-                        }
-                    }
-                    if matches!(kind, ComponentKind::CoolingCoil | ComponentKind::EvapCooler) {
-                        if let Some(cap) = comp.nominal_capacity() {
-                            if is_autosize(cap) {
-                                let rated = match comp
-                                    .design_capacity_modifier(design.t_wb_in, design.t_outdoor)
-                                {
-                                    Some((modifier, range)) => {
-                                        openbse_io::system_sizing::dx_rated_capacity(
-                                            loop_cool, modifier, loop_flow, range,
-                                        )
-                                    }
-                                    None => loop_cool,
-                                };
-                                comp.set_nominal_capacity(rated);
-                                info!(
-                                    "Autosized '{}' capacity: {:.0} W ({:.1} kW; design load {:.0} W)",
-                                    name,
-                                    rated,
-                                    rated / 1000.0,
-                                    loop_cool
-                                );
-                            }
-                        }
-                    }
-
-                    // ── GSHP: autosize both cooling and heating capacities ───────
-                    if matches!(kind, ComponentKind::Gshp) {
-                        if let Some(cool_cap) = comp.nominal_capacity() {
-                            if is_autosize(cool_cap) {
-                                comp.set_nominal_capacity(loop_cool);
-                                comp.set_heating_capacity(loop_heat);
-                                info!(
-                                    "Autosized GSHP '{}': cooling={:.0}W, heating={:.0}W",
-                                    name, loop_cool, loop_heat
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // ── Terminal Box Sizing ───────────────────────────────────────
-                //
-                // Terminal boxes (VAV boxes, PFP boxes) are per-zone components
-                // that need zone-specific sizing for airflow and reheat capacity.
-                //
-                // Unlike AHU components (sized to system-wide peaks), terminals
-                // are sized to their individual zone's peak loads:
-                //   max_air_flow    = zone peak design airflow [kg/s]
-                //   reheat_capacity = see `terminal_reheat_capacity`
-                //
-                for li in &loop_infos {
-                    for (zone_name, term_name) in &li.terminal_boxes {
-                        if let Some(node_idx) = graph.node_by_name(term_name) {
-                            if let GraphComponent::Air(comp) = graph.component_mut(node_idx) {
-                                // Size terminal max_air_flow from the zone design
-                                // flow the VAV control works with, so the box
-                                // minimum is the same fraction of it as in E+.
-                                if comp.design_air_flow_rate().is_none() {
-                                    let zone_flow =
-                                        zone_design_flows.get(zone_name).copied().unwrap_or(0.1);
-                                    // Set in kg/s — terminal boxes use max_air_flow as mass flow
-                                    // (compared against inlet.mass_flow in kg/s), unlike fans
-                                    // which use design_flow_rate in m³/s.
-                                    comp.set_design_air_flow_rate(zone_flow);
-                                    info!(
-                                        "Autosized terminal '{}' max airflow: {:.4} kg/s",
-                                        term_name, zone_flow
-                                    );
-                                }
-
-                                // Heating maximum flow: the zone's design heating
-                                // flow (E+ SingleDuct sizing, ReverseWithLimits).
-                                if let Some(&heat_flow) =
-                                    sizing_result.zone_heating_airflow.get(zone_name)
-                                {
-                                    comp.size_reheat_flow(heat_flow);
-                                }
-
-                                if let Some(cap) = comp.nominal_capacity() {
-                                    if is_autosize(cap) {
-                                        let zone_heat = sizing_result
-                                            .zone_peak_heating
-                                            .get(zone_name)
-                                            .copied()
-                                            .unwrap_or(0.0);
-                                        let zone_temp = resolved_thermostats
-                                            .iter()
-                                            .find(|t| t.zones.contains(zone_name))
-                                            .map(|t| t.heating_setpoint)
-                                            .unwrap_or(21.0);
-                                        // Primary air at the loop's central heating
-                                        // design temperature when given (E+
-                                        // GetHeatingSATempForSizing with a central
-                                        // heating coil), else its cooling supply.
-                                        let primary_temp = model
-                                            .air_loops
-                                            .iter()
-                                            .find(|al| al.name == li.name)
-                                            .and_then(|al| al.controls.central_heating_supply_temp)
-                                            .unwrap_or(li.cooling_supply_temp);
-                                        let reheat = terminal_reheat_capacity(
-                                            zone_heat,
-                                            comp.reheat_primary_air_flow().unwrap_or(0.0),
-                                            primary_temp,
-                                            zone_temp,
-                                        );
-                                        comp.set_nominal_capacity(reheat);
-                                        info!(
-                                            "Autosized terminal '{}' reheat capacity: {:.0} W \
-                                             ({:.1} kW; zone load {:.0} W)",
-                                            term_name,
-                                            reheat,
-                                            reheat / 1000.0,
-                                            zone_heat
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // ── Dual-Duct Box Autosizing ──────────────────────────────────
-                //
-                // Dual-duct boxes are CAV — design_flow is constant at all times.
-                // Size each box from the zone's peak design airflow (max of heating
-                // and cooling design flows), same as VAV max_air_flow.
-                for li in &mut loop_infos {
-                    if li.system_type != AirLoopSystemType::DualDuct {
-                        continue;
-                    }
-                    for (zone_name, dd_box) in &mut li.dd_boxes {
-                        if is_autosize(dd_box.design_flow) {
-                            let zone_flow = sizing_result
-                                .zone_design_airflow
-                                .get(zone_name)
-                                .copied()
-                                .unwrap_or(0.1);
-                            dd_box.design_flow = zone_flow.max(0.01);
-                            info!(
-                                "Autosized dual-duct box '{}' design_flow: {:.4} kg/s",
-                                dd_box.name, dd_box.design_flow
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // ── Plant sizing (E+ Sizing:Plant, non-coincident) ──────────────────────
-        // Boilers, chillers, pumps, towers and heat exchangers marked `autosize`
-        // are sized from the coils just sized above. One that cannot be
-        // resolved is a severe error: the AUTOSIZE sentinel must never reach
-        // the simulation as a −99,999 W capacity.
-        if !model.plant_loops.is_empty() {
-            let sizing_inputs =
-                plant_sizing_inputs(&model, &graph, &radiant_panels, &comp_zone_multiplier);
-            match openbse_io::plant::size_plant(&model, &sizing_inputs) {
-                Ok(sizes) => {
-                    apply_plant_sizes(&model, &mut graph, &sizes);
-                    for w in size_water_coils(&model, &mut graph, &loop_infos, &water_coil_air) {
-                        warn!("{w}");
-                        validation.push_warning(w);
-                    }
-                }
-                Err(errors) => {
-                    for e in &errors {
-                        log::error!("{e}");
-                        validation.push_severe(e.clone());
-                    }
-                    if let Err(e) = std::fs::write(&err_path, validation.to_err_file()) {
-                        warn!("Could not write error file {}: {}", err_path.display(), e);
-                    }
-                    anyhow::bail!(
-                        "Plant sizing failed: {} severe error(s). See {}",
-                        errors.len(),
-                        err_path.display()
-                    );
-                }
-            }
-        }
-
-        // ── Terminal heating limits, after sizing ───────────────────────────────
-        // Without design days a box left to autosize its heating maximum takes
-        // E+'s 0.002032 m³/s per m² of floor area. Each loop then carries its
-        // boxes' heating limits, so the VAV controls give a heating zone the
-        // flow its box runs at.
-        {
-            let rho = site_standard_air_density(&model);
-            let floor_area: HashMap<&str, f64> = resolved_zones_for_oa
-                .iter()
-                .map(|z| (z.name.as_str(), z.floor_area))
-                .collect();
-            for li in &mut loop_infos {
-                for (zone_name, term_name) in &li.terminal_boxes {
-                    let Some(idx) = graph.node_by_name(term_name) else {
-                        continue;
-                    };
-                    let GraphComponent::Air(comp) = graph.component_mut(idx) else {
-                        continue;
-                    };
-                    let area = floor_area.get(zone_name.as_str()).copied().unwrap_or(0.0);
-                    comp.size_reheat_flow(0.002032 * area * rho);
-                    if let (Some(heat_max), Some(t_max), Some(capacity)) = (
-                        comp.reheat_primary_air_flow(),
-                        comp.max_reheat_temp(),
-                        comp.nominal_capacity(),
-                    ) {
-                        li.terminal_heating
-                            .insert(zone_name.clone(), (heat_max, t_max, capacity));
-                    }
-                }
-            }
-        }
-
-        // ── Outdoor-air fractions after sizing ───────────────────────────────────
-        // An autosized fan's flow is known only now: the minimum fraction is the
-        // zones' requirement over it (0 when they state none), and DCV divides
-        // by the design flow.
-        for li in &mut loop_infos {
-            let fan_flow = li.component_names.iter().find_map(|cname| {
-                graph
-                    .node_by_name(cname)
-                    .and_then(|idx| match graph.component(idx) {
-                        GraphComponent::Air(comp) => comp.design_air_flow_rate(),
-                        _ => None,
-                    })
-            });
-            let Some(flow_m3s) = fan_flow.filter(|&f| f > 0.0) else {
-                continue;
-            };
-            li.design_supply_flow = flow_m3s;
-            if li.explicit_min_oa
-                || recirculates_only(li)
-                || li.system_type == AirLoopSystemType::Doas
-            {
-                continue;
-            }
-            let required = li.zone_outdoor_air.values().sum::<f64>() / li.std_air_density;
-            let new_frac = (required / flow_m3s).clamp(0.0, 1.0);
-            if (new_frac - li.min_oa_fraction).abs() > 0.001 {
-                info!(
-                    "Air loop '{}': OA fraction {:.1}% from the zones' outdoor air (after sizing)",
-                    li.name,
-                    new_frac * 100.0
-                );
-            }
-            li.min_oa_fraction = new_frac;
-        }
-
-        // Check if envelope uses ideal loads (ASHRAE 140 mode)
-        let uses_ideal_loads = envelope
-            .as_ref()
-            .map(|env| env.has_ideal_loads())
-            .unwrap_or(false);
-
-        // Ideal loads are per-zone: the envelope solve handles those zones on either
-        // path. The coupled path runs when anything else serves a zone (#191).
-        let has_other_hvac = !model.air_loops.is_empty()
-            || !model.vrf_systems.is_empty()
-            || !model.radiant_panels.is_empty();
-        let ideal_loads_only = uses_ideal_loads && !has_other_hvac;
-
-        if uses_ideal_loads {
-            info!("Ideal loads air system detected — envelope handles those zones directly");
-
-            // For summary report, use ideal loads setpoints if zone_groups don't specify
-            if let Some(ref env) = envelope {
-                for zone in &env.zones {
-                    if let Some(ref il) = zone.input.ideal_loads {
-                        zone_heating_setpoints
-                            .entry(zone.input.name.clone())
-                            .or_insert(il.heating_setpoint);
-                        zone_cooling_setpoints
-                            .entry(zone.input.name.clone())
-                            .or_insert(il.cooling_setpoint);
-                    }
-                }
-            }
-        }
-
-        // ── 6. Set up output writers ──────────────────────────────────────────
-        let mut output_writers: Vec<OutputWriter> = model
-            .outputs
-            .iter()
-            .map(|cfg| OutputWriter::new(cfg.clone()))
-            .collect();
-
-        let mut summary_report = if model.summary_report {
-            let mut report = SummaryReport::new();
-            report.set_unmet_tolerances(
-                model.simulation.unmet_heating_tolerance,
-                model.simulation.unmet_cooling_tolerance,
-            );
-            // Pass envelope area data for WWR reporting
-            if let Some(ref env) = envelope {
-                report.set_envelope_areas(env.envelope_areas.clone());
-                // Pass surface metadata for conduction summary
-                let surface_meta: Vec<_> = env
-                    .surfaces
-                    .iter()
-                    .map(|s| {
-                        let boundary_str = match &s.input.boundary {
-                            openbse_envelope::surface::BoundaryCondition::Outdoor => {
-                                "outdoor".to_string()
-                            }
-                            openbse_envelope::surface::BoundaryCondition::Ground => {
-                                "ground".to_string()
-                            }
-                            openbse_envelope::surface::BoundaryCondition::Adiabatic => {
-                                "adiabatic".to_string()
-                            }
-                            openbse_envelope::surface::BoundaryCondition::Zone(z) => {
-                                format!("zone:{}", z)
-                            }
-                        };
-                        let type_str = match s.input.surface_type {
-                            openbse_envelope::surface::SurfaceType::Wall => "wall",
-                            openbse_envelope::surface::SurfaceType::Floor => "floor",
-                            openbse_envelope::surface::SurfaceType::Roof => "roof",
-                            openbse_envelope::surface::SurfaceType::Ceiling => "ceiling",
-                            openbse_envelope::surface::SurfaceType::Window => "window",
-                        };
-                        (
-                            s.input.name.clone(),
-                            s.input.zone.clone(),
-                            type_str.to_string(),
-                            s.net_area,
-                            s.is_window,
-                            boundary_str,
-                        )
-                    })
-                    .collect();
-                report.set_surface_metadata(surface_meta);
-
-                // Pass zone floor areas for W/m² calculations in loads summary
-                let zone_areas: std::collections::HashMap<String, f64> = env
-                    .zones
-                    .iter()
-                    .map(|z| (z.input.name.clone(), z.input.floor_area))
-                    .collect();
-                report.set_zone_areas(zone_areas);
-                report.set_zone_multipliers(zone_multipliers.clone());
-            }
-            if let Some(ref cz) = model.climate_zone {
-                report.set_climate_zone(cz.clone());
-            }
-            if let Some(r) = &standards_report {
-                report.set_standards_report(r.clone());
-            }
-            Some(report)
-        } else {
-            None
-        };
-
-        // Spatial comfort grid (#136): opt-in, and only meaningful with an envelope.
-        // Zones it can't grid are reported in the .err file; a grid with no
-        // zone at all stops the run before it starts.
-        let mut comfort_recorder = match (&model.comfort_grid, &envelope) {
-            (Some(cfg), Some(env)) => {
-                let recorder = openbse_io::comfort_grid::ComfortGridRecorder::new(cfg, env);
-                let (warnings, severe) = recorder.diagnostics(cfg);
-                for w in warnings {
-                    validation.push_warning(w);
-                }
-                if let Some(e) = severe {
-                    return Err(stop_on_severe(&mut validation, &err_path, vec![e]));
-                }
-                Some(recorder)
-            }
-            (Some(_), None) => {
-                return Err(stop_on_severe(
-                    &mut validation,
-                    &err_path,
-                    vec![
-                        "comfort_grid needs zones and surfaces; the model has no envelope"
-                            .to_string(),
-                    ],
-                ));
-            }
-            _ => None,
-        };
-
-        info!(
-            "Output: {} custom file(s), summary report: {}",
-            output_writers.len(),
-            if summary_report.is_some() {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        );
-
-        // ── 6b. Build VRF systems ──────────────────────────────────────────────
-        use openbse_components::vrf::{VrfIndoorUnit, VrfOutdoorUnit};
-        let mut vrf_systems: Vec<(VrfOutdoorUnit, Vec<VrfIndoorUnit>)> = model
-            .vrf_systems
-            .iter()
-            .map(|sys| {
-                let ou_in = &sys.outdoor_unit;
-
-                // Resolve outdoor unit capacity: autosize sums all indoor unit capacities
-                let total_cool_cap: f64 = sys
-                    .indoor_units
-                    .iter()
-                    .map(|iu| {
-                        if iu.cooling_capacity.is_autosize() {
-                            // A unit with no sizing result is a severe error below.
-                            vrf_zone_peak_cooling.get(&iu.zone).copied().unwrap_or(0.0)
-                        } else {
-                            iu.cooling_capacity.to_f64()
-                        }
-                    })
-                    .sum();
-                let total_heat_cap: f64 = sys
-                    .indoor_units
-                    .iter()
-                    .map(|iu| {
-                        if iu.heating_capacity.is_autosize() {
-                            // A unit with no sizing result is a severe error below.
-                            vrf_zone_peak_heating.get(&iu.zone).copied().unwrap_or(0.0)
-                        } else {
-                            iu.heating_capacity.to_f64()
-                        }
-                    })
-                    .sum();
-
-                let rated_cool_cap = if ou_in.rated_cooling_capacity.is_autosize() {
-                    total_cool_cap.max(1000.0)
-                } else {
-                    ou_in.rated_cooling_capacity.to_f64()
-                };
-                let rated_heat_cap = if ou_in.rated_heating_capacity.is_autosize() {
-                    total_heat_cap.max(1000.0)
-                } else {
-                    ou_in.rated_heating_capacity.to_f64()
-                };
-
-                let mut odu = VrfOutdoorUnit::new(
-                    &ou_in.name,
-                    rated_cool_cap,
-                    rated_heat_cap,
-                    ou_in.rated_cooling_cop,
-                    ou_in.rated_heating_cop,
-                    ou_in.heat_recovery,
-                );
-                odu.submeter = ou_in.submeter.clone();
-
-                // Resolve performance curves by name
-                let resolve_curve = |name: &Option<String>| -> Option<openbse_components::performance_curve::PerformanceCurve> {
-                    name.as_ref().and_then(|n| {
-                        model
-                            .performance_curves
-                            .iter()
-                            .find(|c| c.name() == n)
-                            .cloned()
-                    })
-                };
-                odu.cooling_cap_ft = resolve_curve(&ou_in.cooling_cap_ft);
-                odu.cooling_eir_ft = resolve_curve(&ou_in.cooling_eir_ft);
-                odu.heating_cap_ft = resolve_curve(&ou_in.heating_cap_ft);
-                odu.heating_eir_ft = resolve_curve(&ou_in.heating_eir_ft);
-                odu.cooling_eir_fplr = resolve_curve(&ou_in.cooling_eir_fplr);
-                odu.heating_eir_fplr = resolve_curve(&ou_in.heating_eir_fplr);
-                odu.cooling_plf_fplr = resolve_curve(&ou_in.cooling_plf_fplr);
-                odu.heating_plf_fplr = resolve_curve(&ou_in.heating_plf_fplr);
-                odu.min_plr = ou_in.min_plr;
-
-                // An autosized indoor unit moves its zone's design flow, as E+
-                // sizes a VRF terminal unit's supply air flow from the zone's
-                // design flows, at the site's standard density (E+ StdRhoAir).
-                let site_std_rho = model
-                    .design_days
-                    .first()
-                    .map_or(101_325.0, |dd| dd.pressure)
-                    / (287.042 * 293.15);
-
-                let indoor_units: Vec<VrfIndoorUnit> = sys
-                    .indoor_units
-                    .iter()
-                    .map(|iu_in| {
-                        let cool_cap = if iu_in.cooling_capacity.is_autosize() {
-                            vrf_zone_peak_cooling
-                                .get(&iu_in.zone)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .max(500.0)
-                        } else {
-                            iu_in.cooling_capacity.to_f64()
-                        };
-                        let heat_cap = if iu_in.heating_capacity.is_autosize() {
-                            vrf_zone_peak_heating
-                                .get(&iu_in.zone)
-                                .copied()
-                                .unwrap_or(0.0)
-                                .max(500.0)
-                        } else {
-                            iu_in.heating_capacity.to_f64()
-                        };
-                        let airflow = if iu_in.rated_airflow.is_autosize() {
-                            vrf_zone_design_flow
-                                .get(&iu_in.zone)
-                                .map_or(0.0, |m| m / site_std_rho)
-                        } else {
-                            iu_in.rated_airflow.to_f64()
-                        };
-                        let mut iu =
-                            VrfIndoorUnit::new(&iu_in.name, &iu_in.zone, cool_cap, heat_cap, airflow);
-                        iu.submeter = iu_in.submeter.clone();
-                        iu.cooling_supply_temp = iu_in.cooling_supply_temp;
-                        iu.heating_supply_temp = iu_in.heating_supply_temp;
-                        iu
-                    })
-                    .collect();
-
-                info!(
-                    "VRF system '{}': outdoor unit '{}' ({:.1} kW cool / {:.1} kW heat), {} indoor units",
-                    sys.name,
-                    odu.name,
-                    rated_cool_cap / 1000.0,
-                    rated_heat_cap / 1000.0,
-                    indoor_units.len()
-                );
-
-                (odu, indoor_units)
-            })
-            .collect();
-
-        // Register VRF component names in submeter and kind maps
-        for sys in &model.vrf_systems {
-            comp_submeter.insert(
-                sys.outdoor_unit.name.clone(),
-                sys.outdoor_unit.submeter.clone(),
-            );
-            comp_kind_map.insert(sys.outdoor_unit.name.clone(), ComponentKind::VrfOutdoor);
-            for iu in &sys.indoor_units {
-                comp_submeter.insert(iu.name.clone(), iu.submeter.clone());
-                comp_kind_map.insert(iu.name.clone(), ComponentKind::VrfIndoor);
-            }
-        }
-
-        // ── 6c. Stop on autosize inputs that sizing never resolved ─────────────
-        let never_sized = autosize_check::unsized_autosize_errors(
-            &model,
-            &graph,
-            &loop_infos,
-            &autosize_check::SizedValues {
-                zone_design_flows: &zone_design_flows,
-                zone_peak_cooling: &vrf_zone_peak_cooling,
-                zone_peak_heating: &vrf_zone_peak_heating,
-                zone_sized_flows: &vrf_zone_design_flow,
-            },
-            autosize_check::AirSizing::new(!model.design_days.is_empty(), envelope.is_some()),
-        );
-        if !never_sized.is_empty() {
-            return Err(stop_on_severe(&mut validation, &err_path, never_sized));
-        }
-        for w in sizing_checks::dx_flow_per_capacity_warnings(&graph) {
-            warn!("{w}");
-            validation.push_warning(w);
-        }
-
-        // ── 7. Run the simulation loop ──────────────────────────────────────────
-        info!("Starting simulation...");
-        let mut results: Vec<TimestepResult> = Vec::with_capacity(total_timesteps as usize);
-        let mut sim_time = start_hour as f64 * 3600.0;
-
-        // Night-cycle timers: per-loop remaining ON time [seconds].
-        //
-        // E+ AvailabilityManager:NightCycle uses cycling_run_time = 1800 s (30 min).
-        // Once night-cycle triggers, the system stays ON for this duration before
-        // rechecking. This prevents destructive ON/OFF oscillation at sub-hourly
-        // timesteps where the system would heat the zone above the trigger point,
-        // turn off, let the zone crash, and repeat — wasting energy recharging
-        // thermal mass each cycle.
-        let mut nightcycle_timers: HashMap<String, f64> = HashMap::new();
-        // Air each zone last returned to loops that carry lighting
-        // return-air heat [kg/s] (#51), carried over between timesteps.
-        let mut return_air_flows: HashMap<String, f64> = HashMap::new();
-
-        // ── Pre-compute plant loop simulation order (topological sort) ──────────
-        //
-        // Build a dependency graph from inter-loop references:
-        // - HeatExchanger source_loop: the demand loop simulates first
-        // - Chiller condenser_plant_loop: CHW loop must simulate first
-        // - Chiller heat_recovery plant_loop: CHW loop must simulate first
-        //
-        // Each edge runs from the loop that puts heat into another to that
-        // loop, so a waterside economizer and its chiller both point from the
-        // chilled-water loop to the condenser loop. A loop left in a cycle
-        // runs in input order and sees the other's heat a pass late.
-
-        let plant_loop_order: Vec<usize> = if model.plant_loops.is_empty() {
-            vec![]
-        } else {
-            let loop_indices: HashMap<&str, usize> = model
-                .plant_loops
-                .iter()
-                .enumerate()
-                .map(|(i, pl)| (pl.name.as_str(), i))
-                .collect();
-
-            let n = model.plant_loops.len();
-            let mut adj: Vec<Vec<usize>> = vec![vec![]; n];
-            let mut in_degree: Vec<usize> = vec![0; n];
-
-            for (i, pl) in model.plant_loops.iter().enumerate() {
-                for eq in &pl.supply_equipment {
-                    // HX: the demand loop runs first, so the heat it moves is
-                    // load on its source loop, as a chiller's on its condenser loop
-                    if let openbse_io::input::PlantEquipmentInput::HeatExchanger(hx) = eq {
-                        if let Some(&src_idx) = loop_indices.get(hx.source_loop.as_str()) {
-                            adj[i].push(src_idx);
-                            in_degree[src_idx] += 1;
-                        }
-                    }
-                    // Chiller with condenser loop: CHW loop simulates before condenser
-                    if let openbse_io::input::PlantEquipmentInput::Chiller(c) = eq {
-                        if let Some(ref cdl) = c.condenser_plant_loop {
-                            if let Some(&cond_idx) = loop_indices.get(cdl.as_str()) {
-                                adj[i].push(cond_idx);
-                                in_degree[cond_idx] += 1;
-                            }
-                        }
-                        // Heat recovery: the chiller runs before the loop
-                        // it heats, so that loop's boilers see the credit.
-                        if let Some(hr_idx) = c
-                            .heat_recovery
-                            .as_ref()
-                            .and_then(|hr| loop_indices.get(hr.plant_loop.as_str()))
-                        {
-                            if *hr_idx != i {
-                                adj[i].push(*hr_idx);
-                                in_degree[*hr_idx] += 1;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Kahn's algorithm
-            let mut queue: VecDeque<usize> = in_degree
-                .iter()
-                .enumerate()
-                .filter(|(_, &d)| d == 0)
-                .map(|(i, _)| i)
-                .collect();
-            let mut sorted: Vec<usize> = Vec::with_capacity(n);
-            while let Some(node) = queue.pop_front() {
-                sorted.push(node);
-                for &dep in &adj[node] {
-                    in_degree[dep] -= 1;
-                    if in_degree[dep] == 0 {
-                        queue.push_back(dep);
-                    }
-                }
-            }
-
-            // If cycle detected, append remaining loops (they'll use lag-one-timestep)
-            if sorted.len() < n {
-                warn!("Plant loop dependency cycle detected — using lag-one-timestep for cyclic loops");
-                for i in 0..n {
-                    if !sorted.contains(&i) {
-                        sorted.push(i);
-                    }
-                }
-            }
-
-            if sorted.len() > 1 {
-                let order_names: Vec<&str> = sorted
-                    .iter()
-                    .map(|&i| model.plant_loops[i].name.as_str())
-                    .collect();
-                info!("Plant loop simulation order: {:?}", order_names);
-            }
-
-            sorted
-        };
-
-        // Water coils and reheat terminals loading each plant loop.
-        let plant_coil_demands = openbse_io::plant::air_side_demands_by_loop(&model);
-
-        // Run-time energy-conservation and sanity checks (#160), reported
-        // in the `.err` file once the run ends.
-        let mut checks = run_checks::RunChecks::new(&plant_coil_demands);
-        if let Some(ref mut env) = envelope {
-            checks.envelope("sizing", env.diagnostics.take());
-        }
-
-        // Persistent supply conditions for lag-one-timestep cycle breaking.
-        // Stores each loop's supply temperature and mass flow so downstream
-        // loops (or cyclic dependencies) can read previous-timestep values.
-        let mut loop_supply_conditions: HashMap<String, (f64, f64)> = HashMap::new();
-
-        // Water coils and reheat terminals each plant loop feeds, and the most
-        // water its pumps move [kg/s] (pumps on a loop run in series).
-        let water_feeds: Vec<(usize, petgraph::graph::NodeIndex)> = model
-            .plant_loops
-            .iter()
-            .enumerate()
-            .flat_map(|(i, pl)| {
-                plant_coil_demands[&pl.name]
-                    .iter()
-                    .filter_map(|n| graph.node_by_name(n))
-                    .filter(|&idx| {
-                        matches!(graph.component(idx),
-                            GraphComponent::Air(c) if c.design_water_flow().is_some())
-                    })
-                    .map(move |idx| (i, idx))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        // The most water the coils' pumps can move [kg/s]: a decoupled loop's
-        // coils are served by its demand-side pumps alone.
-        let pump_flow_limit: Vec<Option<f64>> = model
-            .plant_loops
-            .iter()
-            .map(|pl| {
-                let rho = openbse_psychrometrics::water_rho(pl.water_conversion_temp());
-                let decoupled = loop_is_decoupled(pl);
-                pl.supply_equipment
-                    .iter()
-                    .filter(|eq| match eq {
-                        openbse_io::input::PlantEquipmentInput::Pump(p) => {
-                            !decoupled || p.loop_side == openbse_io::input::PumpLoopSide::Demand
-                        }
-                        _ => false,
-                    })
-                    .filter_map(|eq| match graph.component(graph.node_by_name(eq.name())?) {
-                        GraphComponent::Plant(p) => p.design_water_flow_rate(),
-                        _ => None,
-                    })
-                    .map(|v| v * rho)
-                    .reduce(f64::min)
-            })
-            .collect();
-        // Each loop's supply-side pumps, for the water its supply side carries.
-        let supply_pumps: Vec<Vec<SupplyPump>> = model
-            .plant_loops
-            .iter()
-            .map(|pl| {
-                let rho = openbse_psychrometrics::water_rho(pl.water_conversion_temp());
-                pl.supply_equipment
-                    .iter()
-                    .filter_map(|eq| match eq {
-                        openbse_io::input::PlantEquipmentInput::Pump(p)
-                            if p.loop_side == openbse_io::input::PumpLoopSide::Supply =>
-                        {
-                            let design = match graph.component(graph.node_by_name(&p.name)?) {
-                                GraphComponent::Plant(c) => c.design_water_flow_rate()?,
-                                _ => return None,
-                            };
-                            Some(SupplyPump {
-                                constant_speed: p.pump_type
-                                    == openbse_io::input::PumpTypeInput::ConstantSpeed,
-                                design_mass_flow: design * rho,
-                                num_pumps: p.num_pumps,
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .collect();
-        // Each loop's supply temperature below (heating) or above (cooling)
-        // its setpoint when its equipment falls short [K], and the share of
-        // their design water its coils may draw when its pumps cannot move it.
-        let mut plant_supply_offset = vec![0.0_f64; model.plant_loops.len()];
-        // Each loop's supply-side (return, supply) water temperature, `None`
-        // without flow: as last solved, and as at the end of the previous
-        // timestep, which a return-temperature reset reads (E+ setpoint
-        // managers run on the last timestep's node values).
-        let mut plant_loop_temps: Vec<Option<(f64, f64)>> = vec![None; model.plant_loops.len()];
-        let mut plant_reset_temps: Vec<Option<(f64, f64)>> = vec![None; model.plant_loops.len()];
-        let mut plant_flow_scale = vec![1.0_f64; model.plant_loops.len()];
-
-        // ── Warmup: repeat the run period's first week until the zones settle ──
-        //
-        // Without warmup, zones start at outdoor air conditions but surfaces (especially ground
-        // slabs) haven't equilibrated: they cool rapidly, creating enormous heat
-        // losses that persist for weeks. The repeat runs the whole timestep below,
-        // so every system that sets zone conditions acts as it will in the run;
-        // only the results are held back. A run starting in the year's last week
-        // warms up on that last week.
-        let weather_len = weather_data.hours.len() as u32;
-        let warmup_hours = (warmup::WARMUP_DAYS as u32 * 24).min(weather_len);
-        let warmup_start_hour = start_hour.min(weather_len - warmup_hours);
-        let mut warmup_tracker = envelope.as_ref().map(|env| {
-            info!(
-                "Running warmup (up to {} days)...",
-                warmup::MAX_WARMUP_CYCLES as usize * warmup::WARMUP_DAYS
-            );
-            warmup::WarmupTracker::new(env.zones.iter().map(|z| z.input.name.clone()).collect())
-        });
-        let mut warmup_hour = 0_u32;
-        let mut next_run_hour = start_hour;
-        // Zone air starts at the outdoor air conditions of the first warm-up
-        // hour (ASHRAE 140-2023 Section 5.1.1).
-        if let Some(ref mut env) = envelope {
-            if let Some(first) = weather_data.hours.get(warmup_start_hour as usize) {
-                env.initialize_zone_air_from_outdoor(first);
-            }
-        }
-
-        // Precompute sunlit fractions for the entire simulation period (Suncast-style).
-        // Uses Rayon to parallelize the expensive polygon-clipping shadow calculations
-        // across all timesteps, then caches results for O(1) lookup during the annual loop.
-        // Results are saved to a .solar file next to the results CSV and reloaded on
-        // subsequent runs if the geometry fingerprint matches (avoids recomputing when
-        // only schedules/setpoints/HVAC parameters change).
-        let solar_cache_path = output_dir.join(format!("{}.solar", input_stem));
-        if let Some(ref mut env) = envelope {
-            env.precompute_solar(
-                &weather_data.hours,
-                config.timesteps_per_hour,
-                warmup_start_hour.min(start_hour) as usize,
-                end_hour.max(warmup_start_hour + warmup_hours) as usize,
-                Some(&solar_cache_path),
-            );
-        }
-
-        let month_names = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let mut last_progress_day = 0u32;
-        // Heat (sensible, latent) [W] that water heaters put into their ambient
-        // zones last timestep: tank standby losses, less what a heat pump's
-        // evaporator draws from the air (#61). Applied with a one-step lag, as
-        // the DHW systems are simulated after the zone heat balance.
-        let mut dhw_zone_gains: HashMap<String, (f64, f64)> = HashMap::new();
-
-        loop {
-            // End of a warmup repeat: go round again, or start the run period.
-            if warmup_hour == warmup_hours {
-                if let (Some(tracker), Some(env)) = (&mut warmup_tracker, &mut envelope) {
-                    let misses = tracker.end_cycle();
-                    let cycles = tracker.cycles();
-                    info!(
-                        "Warmup repeat {cycles}/{}: {} day(s) not settled",
-                        warmup::MAX_WARMUP_CYCLES,
-                        misses.len()
-                    );
-                    let finished = misses.is_empty() || cycles == warmup::MAX_WARMUP_CYCLES;
-                    if !finished {
-                        warmup_hour = 0;
-                    } else {
-                        if let Some(miss) = misses.first() {
-                            validation.push_warning(format!(
-                                "Warmup did not converge in {} days: {} zone-day(s) still                                  changing, e.g. zone '{}' day {}: {}. The run starts from an                                  unsettled state.",
-                                cycles as usize * warmup::WARMUP_DAYS,
-                                misses.len(),
-                                miss.zone,
-                                miss.day,
-                                miss.detail,
-                            ));
-                        } else {
-                            info!(
-                                "Warmup converged after {} days",
-                                cycles as usize * warmup::WARMUP_DAYS
-                            );
-                        }
-                        // BDF3 with temp_prev2/3 left over from warmup can diverge
-                        // in the first steps of the run; restart from this state.
-                        env.reset_bdf_history_to_current();
-                        env.reset_diagnostic_accumulators();
-                        checks.envelope("warmup", env.diagnostics.take());
-                        sim_time = start_hour as f64 * 3600.0;
-                        nightcycle_timers.clear();
-                        warmup_tracker = None;
-                        info!("Starting main simulation...");
-                    }
-                }
-            }
-            let in_warmup = warmup_tracker.is_some();
-            graph.set_warmup(in_warmup);
-            let hour_idx = if in_warmup {
-                warmup_hour += 1;
-                warmup_start_hour + warmup_hour - 1
-            } else {
-                if next_run_hour == end_hour {
-                    break;
-                }
-                next_run_hour += 1;
-                next_run_hour - 1
-            };
-            let weather_hour = &weather_data.hours[hour_idx as usize];
-            // Previous hour for sub-hourly interpolation (wraps to last hour of year)
-            let prev_hour_idx = if hour_idx > 0 {
-                hour_idx - 1
-            } else {
-                weather_data.hours.len() as u32 - 1
-            };
-            let prev_weather = &weather_data.hours[prev_hour_idx as usize];
-            let next_hour_idx = (hour_idx as usize + 1) % weather_data.hours.len();
-            let next_weather = &weather_data.hours[next_hour_idx];
-            let (month, day) = month_day_from_hour(hour_idx, &days_in_months);
-            let hour = (hour_idx % 24) + 1;
-
-            // Daylight saving: on a DST day schedules read one clock hour
-            // later (E+ getHrTsVal, hr + DSTIndicator); hour 24 reads the next
-            // day's hour 1 with that day's type and date.
-            if let (Some((dst_start, dst_end)), Some(env)) =
-                (daylight_saving_days, envelope.as_mut())
-            {
-                let year_hours = weather_data.hours.len() as u32;
-                let today = (hour_idx % year_hours) / 24 + 1;
-                let (next_month, next_day) =
-                    month_day_from_hour((hour_idx + 24) % year_hours, &days_in_months);
-                let shift = openbse_envelope::DaylightSavingShift {
-                    active: openbse_envelope::in_daylight_saving(today, dst_start, dst_end),
-                    next_day_type: env.schedule_day_type(next_month, next_day),
-                    next_day_of_year: (today % 365) + 1,
-                };
-                env.schedule_manager.set_daylight_saving(shift);
-            }
-
-            // Log progress every 7 simulated days
-            let abs_day = hour_idx / 24;
-            if !in_warmup
-                && (abs_day >= last_progress_day + 7 || (abs_day == start_hour / 24 && hour == 1))
-            {
-                let completed = hour_idx - start_hour;
-                let total = end_hour - start_hour;
-                let pct = if total > 0 {
-                    completed as f64 / total as f64 * 100.0
-                } else {
-                    0.0
-                };
-                info!(
-                    "Simulating {} {} ... ({:.0}%)",
-                    month_names[(month - 1) as usize],
-                    day,
-                    pct
-                );
-                last_progress_day = abs_day;
-            }
-
-            for sub in 1..=config.timesteps_per_hour {
-                let interp_weather = weather_hour.at_timestep(
-                    prev_weather,
-                    next_weather,
-                    sub,
-                    config.timesteps_per_hour,
-                );
-                let outdoor_air = interp_weather.to_air_state();
-
-                let ctx = SimulationContext {
-                    timestep: TimeStep {
+                    let result = TimestepResult {
                         month,
                         day,
                         hour,
                         sub_hour: sub,
-                        timesteps_per_hour: config.timesteps_per_hour,
-                        sim_time_s: sim_time,
-                        dt,
-                    },
-                    outdoor_air,
-                    day_type: DayType::WeatherDay,
-                    is_sizing: false,
-                    sizing_internal_gains: SizingInternalGains::Full,
-                };
+                        component_outputs: HashMap::new(),
+                    };
+                    (env_result, result)
+                } else {
+                    // ═══════════════════════════════════════════════════════
+                    // COUPLED ENVELOPE + HVAC SIMULATION
+                    // Multi-loop aware: dispatches to PSZ-AC, DOAS, FCU, VAV
+                    // control strategies based on each loop's system type.
+                    // ═══════════════════════════════════════════════════════
 
-                if let Some(ref mut env) = envelope {
-                    let t_outdoor = interp_weather.dry_bulb;
+                    // Compute day-of-week for schedule lookups (8 = holiday)
+                    let dow = env.schedule_day_type(month, day);
 
-                    // Build HVAC conditions and solve envelope
-                    let has_external_hvac = !resolved_thermostats.is_empty();
-                    // For the run-time checks (#160), from the last HVAC iteration:
-                    // each plant loop's (demand, delivered), each zone's HVAC heat
-                    // (sent, received), and (converged, worst zone and change).
-                    let mut step_plant: Vec<(String, f64, f64)> = Vec::new();
-                    let mut step_delivery: Vec<(String, f64, f64)> = Vec::new();
-                    let mut step_convergence: Option<(bool, Option<(String, f64)>)> = None;
-                    let (env_result, hvac_result) = if ideal_loads_only || !has_external_hvac {
-                        // ═══════════════════════════════════════════════════════
-                        // IDEAL LOADS or FREE-FLOAT MODE
-                        // ═══════════════════════════════════════════════════════
-                        // Blind control (#104) — shared helper with coupled path (#108)
-                        {
-                            let doy_b = ctx.timestep.day_of_year();
-                            let sh_b = openbse_envelope::solar::local_solar_hour(
-                                ctx.timestep.sun_hour(),
-                                env.time_zone,
-                                env.longitude,
-                                doy_b,
-                            );
-                            let sol_alt_b =
-                                openbse_envelope::solar::solar_position(doy_b, sh_b, env.latitude)
-                                    .altitude;
-                            let zone_temps_b: HashMap<String, f64> = env
-                                .zones
-                                .iter()
-                                .map(|z| (z.input.name.clone(), z.temp))
-                                .collect();
-                            evaluate_blind_control(
-                                &mut env.surfaces,
-                                &env.window_constructions,
-                                &zone_temps_b,
-                                interp_weather.direct_normal_rad,
-                                sol_alt_b,
-                            );
-                        }
-                        let mut hvac_conds = ZoneHvacConditions::default();
-                        add_zone_gains(&mut hvac_conds, &dhw_zone_gains);
-                        let env_result = env.solve_timestep(&ctx, &interp_weather, &hvac_conds);
-                        // BDF history update happens once below, outside
-                        // this if/else — do NOT call it here too.
+                    // ── Predictor-Corrector HVAC-Envelope Iteration ──
+                    //
+                    // The HVAC system response depends on zone temperature
+                    // (return air temp → coil inlet → cooling capacity) and the
+                    // zone temperature depends on HVAC supply conditions. A single
+                    // sequential pass uses stale zone temps from the previous
+                    // timestep, which can cause the zone to oscillate or settle
+                    // at the wrong temperature.
+                    //
+                    // We iterate: HVAC → Envelope → (check convergence) → repeat.
+                    // The run-time checks report timesteps that don't converge.
+                    const MAX_HVAC_ITER: usize = 10;
+                    const HVAC_CONV_TOL: f64 = 0.05; // °C
 
-                        let result = TimestepResult {
-                            month,
-                            day,
-                            hour,
-                            sub_hour: sub,
-                            component_outputs: HashMap::new(),
-                        };
-                        (env_result, result)
-                    } else {
-                        // ═══════════════════════════════════════════════════════
-                        // COUPLED ENVELOPE + HVAC SIMULATION
-                        // Multi-loop aware: dispatches to PSZ-AC, DOAS, FCU, VAV
-                        // control strategies based on each loop's system type.
-                        // ═══════════════════════════════════════════════════════
+                    let mut current_zone_temps: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), control_temp_for(z)))
+                        .collect();
+                    // Save initial zone temps for terminal control signals (frozen across
+                    // HVAC iterations to prevent oscillation).  AHU-level controls use
+                    // the updated current_zone_temps for SAT reset/economizer convergence,
+                    // but terminal control signals must be stable across iterations.
+                    let initial_zone_temps: HashMap<String, f64> = current_zone_temps.clone();
 
-                        // Compute day-of-week for schedule lookups (8 = holiday)
-                        let dow = env.schedule_day_type(month, day);
+                    // Ideal loads at setpoint — initialized from previous timestep,
+                    // then updated after each envelope solve to reflect current
+                    // conditions.  This allows smooth load tapering during
+                    // transitions (E+-style iterative convergence).
+                    let mut current_cooling_loads: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), z.ideal_cooling_load))
+                        .collect();
+                    let mut current_heating_loads: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), z.ideal_heating_load))
+                        .collect();
+                    let mut loads_to_heating_sp: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), z.load_to_heating_setpoint))
+                        .collect();
 
-                        // ── Predictor-Corrector HVAC-Envelope Iteration ──
-                        //
-                        // The HVAC system response depends on zone temperature
-                        // (return air temp → coil inlet → cooling capacity) and the
-                        // zone temperature depends on HVAC supply conditions. A single
-                        // sequential pass uses stale zone temps from the previous
-                        // timestep, which can cause the zone to oscillate or settle
-                        // at the wrong temperature.
-                        //
-                        // We iterate: HVAC → Envelope → (check convergence) → repeat.
-                        // The run-time checks report timesteps that don't converge.
-                        const MAX_HVAC_ITER: usize = 10;
-                        const HVAC_CONV_TOL: f64 = 0.05; // °C
+                    let mut final_hvac_result = None;
+                    let mut final_env_result = None;
+                    // The last iteration's conditions with the coils' own
+                    // (undamped) supply, when damping changed what the zones
+                    // received; the corrector solve below uses them (#166).
+                    let mut undamped_conds: Option<ZoneHvacConditions> = None;
 
-                        let mut current_zone_temps: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), control_temp_for(z)))
-                            .collect();
-                        // Save initial zone temps for terminal control signals (frozen across
-                        // HVAC iterations to prevent oscillation).  AHU-level controls use
-                        // the updated current_zone_temps for SAT reset/economizer convergence,
-                        // but terminal control signals must be stable across iterations.
-                        let initial_zone_temps: HashMap<String, f64> = current_zone_temps.clone();
+                    // E+-style predictor temps: free-floating zone temps WITHOUT
+                    // HVAC, computed by the envelope. The previous timestep's seed
+                    // the first HVAC iteration, whose envelope solve refreshes them.
+                    let mut loads_to_cooling_sp: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| {
+                            let sp = zone_cooling_setpoints.get(&z.input.name).copied();
+                            let load =
+                                sp.map_or(-z.ideal_cooling_load, |sp| z.ideal_load_line.at(sp));
+                            (z.input.name.clone(), load)
+                        })
+                        .collect();
+                    let mut predictor_no_hvac_temps: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), z.temp_no_hvac))
+                        .collect();
 
-                        // Ideal loads at setpoint — initialized from previous timestep,
-                        // then updated after each envelope solve to reflect current
-                        // conditions.  This allows smooth load tapering during
-                        // transitions (E+-style iterative convergence).
-                        let mut current_cooling_loads: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), z.ideal_cooling_load))
-                            .collect();
-                        let mut current_heating_loads: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), z.ideal_heating_load))
-                            .collect();
-                        let mut loads_to_heating_sp: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), z.load_to_heating_setpoint))
-                            .collect();
+                    // Track previous supply conditions for damping.
+                    // ON/OFF cycling systems oscillate between full-capacity
+                    // and zero, preventing convergence. Averaging successive
+                    // supply conditions damps this oscillation.
+                    let mut prev_supply_conditions: HashMap<String, (f64, f64, f64)> =
+                        HashMap::new();
 
-                        let mut final_hvac_result = None;
-                        let mut final_env_result = None;
-                        // The last iteration's conditions with the coils' own
-                        // (undamped) supply, when damping changed what the zones
-                        // received; the corrector solve below uses them (#166).
-                        let mut undamped_conds: Option<ZoneHvacConditions> = None;
+                    // Zone humidity ratios for economizer enthalpy calculations.
+                    // Initialized from zone state before HVAC iteration; treated as
+                    // frozen (like initial_zone_temps) since humidity changes slowly.
+                    let zone_humidity_ratios: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .map(|z| (z.input.name.clone(), z.humidity_ratio))
+                        .collect();
+                    // Zone RH setpoints from zone YAML inputs.
+                    let zone_max_rh: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .filter_map(|z| {
+                            z.input
+                                .max_relative_humidity
+                                .map(|v| (z.input.name.clone(), v))
+                        })
+                        .collect();
+                    let zone_min_rh: HashMap<String, f64> = env
+                        .zones
+                        .iter()
+                        .filter_map(|z| {
+                            z.input
+                                .min_relative_humidity
+                                .map(|v| (z.input.name.clone(), v))
+                        })
+                        .collect();
 
-                        // E+-style predictor temps: free-floating zone temps WITHOUT
-                        // HVAC, computed by the envelope. The previous timestep's seed
-                        // the first HVAC iteration, whose envelope solve refreshes them.
-                        let mut loads_to_cooling_sp: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| {
-                                let sp = zone_cooling_setpoints.get(&z.input.name).copied();
-                                let load =
-                                    sp.map_or(-z.ideal_cooling_load, |sp| z.ideal_load_line.at(sp));
-                                (z.input.name.clone(), load)
-                            })
-                            .collect();
-                        let mut predictor_no_hvac_temps: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), z.temp_no_hvac))
-                            .collect();
+                    // Return-air temperatures seen by the coils: contained hot
+                    // aisles for data-center zones, stratified returns (#91,
+                    // #225) and lighting return-air heat (#51), all recomputed
+                    // each HVAC iteration below.
+                    let mut dc_returns = data_center_return_temps(
+                        env,
+                        &current_zone_temps,
+                        hour,
+                        dow,
+                        ctx.outdoor_air.p_b,
+                    );
+                    env.update_daylighting(&ctx, &interp_weather);
+                    let lighting_return_air = env.lighting_return_air_gains(&ctx);
 
-                        // Track previous supply conditions for damping.
-                        // ON/OFF cycling systems oscillate between full-capacity
-                        // and zero, preventing convergence. Averaging successive
-                        // supply conditions damps this oscillation.
-                        let mut prev_supply_conditions: HashMap<String, (f64, f64, f64)> =
-                            HashMap::new();
-
-                        // Zone humidity ratios for economizer enthalpy calculations.
-                        // Initialized from zone state before HVAC iteration; treated as
-                        // frozen (like initial_zone_temps) since humidity changes slowly.
-                        let zone_humidity_ratios: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .map(|z| (z.input.name.clone(), z.humidity_ratio))
-                            .collect();
-                        // Zone RH setpoints from zone YAML inputs.
-                        let zone_max_rh: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .filter_map(|z| {
-                                z.input
-                                    .max_relative_humidity
-                                    .map(|v| (z.input.name.clone(), v))
-                            })
-                            .collect();
-                        let zone_min_rh: HashMap<String, f64> = env
-                            .zones
-                            .iter()
-                            .filter_map(|z| {
-                                z.input
-                                    .min_relative_humidity
-                                    .map(|v| (z.input.name.clone(), v))
-                            })
-                            .collect();
-
-                        // Return-air temperatures seen by the coils: contained hot
-                        // aisles for data-center zones, stratified returns (#91,
-                        // #225) and lighting return-air heat (#51), all recomputed
-                        // each HVAC iteration below.
-                        let mut dc_returns = data_center_return_temps(
-                            env,
-                            &current_zone_temps,
-                            hour,
-                            dow,
-                            ctx.outdoor_air.p_b,
-                        );
-                        env.update_daylighting(&ctx, &interp_weather);
-                        let lighting_return_air = env.lighting_return_air_gains(&ctx);
-
-                        // ── Dynamic blind control (#104) ─────────────────────────
-                        // Evaluate shading control triggers once per timestep, before
-                        // the HVAC iteration loop, using previous-step surface conditions
-                        // (one-step lag matches E+ WindowShadingControl behavior).
-                        // Shared helper with the ideal-loads path (#108).
-                        {
-                            let doy = ctx.timestep.day_of_year();
-                            let solar_hour = openbse_envelope::solar::local_solar_hour(
-                                ctx.timestep.sun_hour(),
-                                env.time_zone,
-                                env.longitude,
-                                doy,
-                            );
-                            let sol_alt = openbse_envelope::solar::solar_position(
-                                doy,
-                                solar_hour,
-                                env.latitude,
-                            )
-                            .altitude;
-                            evaluate_blind_control(
-                                &mut env.surfaces,
-                                &env.window_constructions,
-                                &current_zone_temps,
-                                interp_weather.direct_normal_rad,
-                                sol_alt,
-                            );
-                        }
-
-                        // Setpoints in force this timestep: a thermostat's schedules
-                        // (a `thermostat_schedule` entry or a named setpoint schedule)
-                        // override the constants. Mode, loads and coil control all
-                        // use these (#117).
+                    // ── Dynamic blind control (#104) ─────────────────────────
+                    // Evaluate shading control triggers once per timestep, before
+                    // the HVAC iteration loop, using previous-step surface conditions
+                    // (one-step lag matches E+ WindowShadingControl behavior).
+                    // Shared helper with the ideal-loads path (#108).
+                    {
                         let doy = ctx.timestep.day_of_year();
-                        let scheduled_sp = scheduled_setpoints(
-                            &zone_heating_setpoints,
-                            &zone_cooling_setpoints,
-                            &zone_sp_schedule,
-                            hour,
-                            ctx.timestep.hour_fraction(),
+                        let solar_hour = openbse_envelope::solar::local_solar_hour(
+                            ctx.timestep.sun_hour(),
+                            env.time_zone,
+                            env.longitude,
                             doy,
-                            &|name| env.schedule_manager.value_doy(name, hour, dow, doy),
                         );
-                        let (zone_heating_setpoints, zone_cooling_setpoints) =
-                            scheduled_sp.as_ref().map_or(
-                                (&zone_heating_setpoints, &zone_cooling_setpoints),
-                                |(heat, cool)| (heat, cool),
-                            );
-                        // Radiant panels meet the zone's load to setpoint (#167):
-                        // the predictor's load to start, then the load still
-                        // unmet after each envelope solve. Controlled on the
-                        // in-iteration air temperature instead, they flipped on
-                        // and off between iterations.
-                        let mut panel_loads = radiant_panel_loads(
-                            &radiant_panels,
-                            &radiant_panel_zone_loads(
-                                &radiant_panels,
-                                &env.zones,
-                                &zone_heating_setpoints,
-                                zone_cooling_setpoints,
-                                |rp| rp.convective_output,
-                            ),
+                        let sol_alt =
+                            openbse_envelope::solar::solar_position(doy, solar_hour, env.latitude)
+                                .altitude;
+                        evaluate_blind_control(
+                            &mut env.surfaces,
+                            &env.window_constructions,
                             &current_zone_temps,
+                            interp_weather.direct_normal_rad,
+                            sol_alt,
                         );
-                        // VRF indoor units hold the mode the predictor calls for
-                        // (#170); their load follows each envelope solve.
-                        let mut vrf_modes: HashMap<String, openbse_components::vrf::VrfMode> =
-                            vrf_zone_loads(
-                                &vrf_systems,
-                                &env.zones,
+                    }
+
+                    // Setpoints in force this timestep: a thermostat's schedules
+                    // (a `thermostat_schedule` entry or a named setpoint schedule)
+                    // override the constants. Mode, loads and coil control all
+                    // use these (#117).
+                    let doy = ctx.timestep.day_of_year();
+                    let scheduled_sp = scheduled_setpoints(
+                        &zone_heating_setpoints,
+                        &zone_cooling_setpoints,
+                        &zone_sp_schedule,
+                        hour,
+                        ctx.timestep.hour_fraction(),
+                        doy,
+                        &|name| env.schedule_manager.value_doy(name, hour, dow, doy),
+                    );
+                    let (zone_heating_setpoints, zone_cooling_setpoints) =
+                        scheduled_sp.as_ref().map_or(
+                            (&zone_heating_setpoints, &zone_cooling_setpoints),
+                            |(heat, cool)| (heat, cool),
+                        );
+                    // Radiant panels meet the zone's load to setpoint (#167):
+                    // the predictor's load to start, then the load still
+                    // unmet after each envelope solve. Controlled on the
+                    // in-iteration air temperature instead, they flipped on
+                    // and off between iterations.
+                    let mut panel_loads = radiant_panel_loads(
+                        &radiant_panels,
+                        &radiant_panel_zone_loads(
+                            &radiant_panels,
+                            &env.zones,
+                            &zone_heating_setpoints,
+                            zone_cooling_setpoints,
+                            |rp| rp.convective_output,
+                        ),
+                        &current_zone_temps,
+                    );
+                    // VRF indoor units hold the mode the predictor calls for
+                    // (#170); their load follows each envelope solve.
+                    let mut vrf_modes: HashMap<String, openbse_components::vrf::VrfMode> =
+                        vrf_zone_loads(
+                            &vrf_systems,
+                            &env.zones,
+                            &zone_heating_setpoints,
+                            zone_cooling_setpoints,
+                        )
+                        .into_iter()
+                        .map(|(zone, (mode, _))| (zone, mode))
+                        .collect();
+                    plant_reset_temps.clone_from(&plant_loop_temps);
+                    for hvac_iter in 0..MAX_HVAC_ITER {
+                        // Each water coil gets its loop's supply water.
+                        if hvac_iter == 0 {
+                            plant_flow_scale.fill(1.0);
+                        }
+                        for &(li, idx) in &water_feeds {
+                            let t_supply = plant_supply_setpoint(
+                                &model.plant_loops[li],
+                                interp_weather.dry_bulb,
+                                plant_reset_temps[li],
+                            ) + plant_supply_offset[li];
+                            if let GraphComponent::Air(c) = graph.component_mut(idx) {
+                                let flow =
+                                    c.design_water_flow().unwrap_or(0.0) * plant_flow_scale[li];
+                                c.set_water_inlet(&WaterPort::new(
+                                    openbse_psychrometrics::FluidState::water(t_supply, flow),
+                                ));
+                            }
+                        }
+                        // The hot-aisle return follows the supply the units are
+                        // producing now, not last timestep's (CRAC-5 / #62).
+                        if hvac_iter > 0 {
+                            dc_returns = data_center_return_temps(
+                                env,
+                                &current_zone_temps,
+                                hour,
+                                dow,
+                                ctx.outdoor_air.p_b,
+                            );
+                        }
+                        let mut zone_return_temps: HashMap<String, f64> = dc_returns
+                            .iter()
+                            .map(|(n, r)| (n.clone(), r.temp))
+                            .collect();
+                        let stratified_rises = add_stratified_returns(
+                            &mut zone_return_temps,
+                            &env.zones,
+                            &current_zone_temps,
+                            &zone_humidity_ratios,
+                        );
+                        let lighting_rises = add_lighting_return_heat(
+                            &mut zone_return_temps,
+                            &lighting_return_air,
+                            &return_air_flows,
+                            &current_zone_temps,
+                            &zone_humidity_ratios,
+                        );
+
+                        // Each zone's moisture load line from the latest
+                        // envelope solve (the humidifier setpoint).
+                        let zone_moisture_lines: HashMap<
+                            String,
+                            openbse_envelope::zone::MoistureLoadLine,
+                        > = env
+                            .zones
+                            .iter()
+                            .map(|z| (z.input.name.clone(), z.moisture_load_line))
+                            .collect();
+
+                        // Step 1: Run HVAC with current zone temps and loads
+                        let (mut hvac_result, zone_supply_conditions, zone_return_flows) =
+                            simulate_all_loops(
+                                &mut graph,
+                                &ctx,
+                                &mut loop_infos,
+                                &current_zone_temps,
                                 &zone_heating_setpoints,
                                 zone_cooling_setpoints,
-                            )
-                            .into_iter()
-                            .map(|(zone, (mode, _))| (zone, mode))
-                            .collect();
-                        plant_reset_temps.clone_from(&plant_loop_temps);
-                        for hvac_iter in 0..MAX_HVAC_ITER {
-                            // Each water coil gets its loop's supply water.
-                            if hvac_iter == 0 {
-                                plant_flow_scale.fill(1.0);
-                            }
-                            for &(li, idx) in &water_feeds {
-                                let t_supply = plant_supply_setpoint(
-                                    &model.plant_loops[li],
-                                    interp_weather.dry_bulb,
-                                    plant_reset_temps[li],
-                                ) + plant_supply_offset[li];
-                                if let GraphComponent::Air(c) = graph.component_mut(idx) {
-                                    let flow =
-                                        c.design_water_flow().unwrap_or(0.0) * plant_flow_scale[li];
-                                    c.set_water_inlet(&WaterPort::new(
-                                        openbse_psychrometrics::FluidState::water(t_supply, flow),
-                                    ));
-                                }
-                            }
-                            // The hot-aisle return follows the supply the units are
-                            // producing now, not last timestep's (CRAC-5 / #62).
-                            if hvac_iter > 0 {
-                                dc_returns = data_center_return_temps(
-                                    env,
-                                    &current_zone_temps,
-                                    hour,
-                                    dow,
-                                    ctx.outdoor_air.p_b,
-                                );
-                            }
-                            let mut zone_return_temps: HashMap<String, f64> = dc_returns
-                                .iter()
-                                .map(|(n, r)| (n.clone(), r.temp))
-                                .collect();
-                            let stratified_rises = add_stratified_returns(
-                                &mut zone_return_temps,
-                                &env.zones,
-                                &current_zone_temps,
+                                &zone_unocc_heating_setpoints,
+                                &zone_unocc_cooling_setpoints,
+                                &zone_design_flows,
+                                t_outdoor,
+                                Some(&env.schedule_manager),
+                                hour,
+                                dow,
+                                &mut nightcycle_timers,
+                                dt,
+                                &current_cooling_loads,
+                                &current_heating_loads,
+                                &loads_to_heating_sp,
+                                &loads_to_cooling_sp,
+                                &initial_zone_temps,
+                                &predictor_no_hvac_temps,
                                 &zone_humidity_ratios,
-                            );
-                            let lighting_rises = add_lighting_return_heat(
-                                &mut zone_return_temps,
-                                &lighting_return_air,
-                                &return_air_flows,
-                                &current_zone_temps,
-                                &zone_humidity_ratios,
+                                &zone_max_rh,
+                                &zone_min_rh,
+                                &zone_moisture_lines,
+                                &zone_return_temps,
                             );
 
-                            // Each zone's moisture load line from the latest
-                            // envelope solve (the humidifier setpoint).
-                            let zone_moisture_lines: HashMap<
-                                String,
-                                openbse_envelope::zone::MoistureLoadLine,
-                            > = env
-                                .zones
-                                .iter()
-                                .map(|z| (z.input.name.clone(), z.moisture_load_line))
-                                .collect();
-
-                            // Step 1: Run HVAC with current zone temps and loads
-                            let (mut hvac_result, zone_supply_conditions, zone_return_flows) =
-                                simulate_all_loops(
-                                    &mut graph,
-                                    &ctx,
-                                    &mut loop_infos,
-                                    &current_zone_temps,
-                                    &zone_heating_setpoints,
-                                    zone_cooling_setpoints,
-                                    &zone_unocc_heating_setpoints,
-                                    &zone_unocc_cooling_setpoints,
-                                    &zone_design_flows,
-                                    t_outdoor,
-                                    Some(&env.schedule_manager),
-                                    hour,
-                                    dow,
-                                    &mut nightcycle_timers,
-                                    dt,
-                                    &current_cooling_loads,
-                                    &current_heating_loads,
-                                    &loads_to_heating_sp,
-                                    &loads_to_cooling_sp,
-                                    &initial_zone_temps,
-                                    &predictor_no_hvac_temps,
-                                    &zone_humidity_ratios,
-                                    &zone_max_rh,
-                                    &zone_min_rh,
-                                    &zone_moisture_lines,
-                                    &zone_return_temps,
-                                );
-
-                            // Radiant panels run before the plant, so the plant
-                            // supplies what the zones receive this iteration.
-                            for (rp, &load) in radiant_panels.iter_mut().zip(&panel_loads) {
-                                use openbse_components::radiant_panel::RadiantPanelSource;
-                                if rp.source == RadiantPanelSource::Electric {
-                                    rp.simulate_electric(load / rp.rated_capacity.max(1.0));
-                                } else {
-                                    let t_water = rp.entering_water_temp;
-                                    let t_zone =
-                                        current_zone_temps.get(&rp.zone).copied().unwrap_or(21.0);
-                                    rp.simulate_water(t_water, t_zone, load);
-                                }
+                        // Radiant panels run before the plant, so the plant
+                        // supplies what the zones receive this iteration.
+                        for (rp, &load) in radiant_panels.iter_mut().zip(&panel_loads) {
+                            use openbse_components::radiant_panel::RadiantPanelSource;
+                            if rp.source == RadiantPanelSource::Electric {
+                                rp.simulate_electric(load / rp.rated_capacity.max(1.0));
+                            } else {
+                                let t_water = rp.entering_water_temp;
+                                let t_zone =
+                                    current_zone_temps.get(&rp.zone).copied().unwrap_or(21.0);
+                                rp.simulate_water(t_water, t_zone, load);
                             }
+                        }
 
-                            // Step 1b: Run plant loops in topological order.
-                            //
-                            // Loops are simulated in dependency order (pre-computed above):
-                            // - Source loops before HX demand loops
-                            // - CHW loops before condenser loops
-                            // Each loop collects demand from air-side coils and/or
-                            // condenser heat rejection, then simulates supply equipment.
-                            // Supply conditions are stored for downstream dependencies.
-                            // Air-side demand on each loop, known before any loop
-                            // runs: heat-recovery chillers need their receiving
-                            // loop's demand.
-                            let mut radiant_loads: HashMap<&str, f64> = HashMap::new();
-                            let air_side_loads: HashMap<&str, f64> = model
-                                .plant_loops
-                                .iter()
-                                .map(|pl| {
-                                    // 1. Air-side coil demand: thermal output of the water
-                                    //    coils and reheat terminals connected to this loop.
-                                    let mut load = openbse_io::plant::coil_plant_load(
-                                        &plant_coil_demands[&pl.name],
-                                        &hvac_result.component_outputs,
-                                        &comp_zone_multiplier,
-                                    );
-                                    // 2a. Radiant panel demand from water-source panels on
-                                    //     this loop. Panel thermal output is heat removed
-                                    //     from the water: positive for HW panels, negative
-                                    //     for CHW panels.
-                                    for (rp_input, rp) in
-                                        model.radiant_panels.iter().zip(radiant_panels.iter())
-                                    {
-                                        if rp_input.plant_loop.as_deref() == Some(pl.name.as_str())
-                                        {
-                                            let rp_load = rp.thermal_output_to_zone
-                                                * comp_zone_multiplier
-                                                    .get(&rp.name)
-                                                    .copied()
-                                                    .unwrap_or(1.0);
-                                            load += rp_load;
-                                            *radiant_loads.entry(pl.name.as_str()).or_default() +=
-                                                rp_load.abs();
-                                        }
+                        // Step 1b: Run plant loops in topological order.
+                        //
+                        // Loops are simulated in dependency order (pre-computed above):
+                        // - Source loops before HX demand loops
+                        // - CHW loops before condenser loops
+                        // Each loop collects demand from air-side coils and/or
+                        // condenser heat rejection, then simulates supply equipment.
+                        // Supply conditions are stored for downstream dependencies.
+                        // Air-side demand on each loop, known before any loop
+                        // runs: heat-recovery chillers need their receiving
+                        // loop's demand.
+                        let mut radiant_loads: HashMap<&str, f64> = HashMap::new();
+                        let air_side_loads: HashMap<&str, f64> = model
+                            .plant_loops
+                            .iter()
+                            .map(|pl| {
+                                // 1. Air-side coil demand: thermal output of the water
+                                //    coils and reheat terminals connected to this loop.
+                                let mut load = openbse_io::plant::coil_plant_load(
+                                    &plant_coil_demands[&pl.name],
+                                    &hvac_result.component_outputs,
+                                    &comp_zone_multiplier,
+                                );
+                                // 2a. Radiant panel demand from water-source panels on
+                                //     this loop. Panel thermal output is heat removed
+                                //     from the water: positive for HW panels, negative
+                                //     for CHW panels.
+                                for (rp_input, rp) in
+                                    model.radiant_panels.iter().zip(radiant_panels.iter())
+                                {
+                                    if rp_input.plant_loop.as_deref() == Some(pl.name.as_str()) {
+                                        let rp_load = rp.thermal_output_to_zone
+                                            * comp_zone_multiplier
+                                                .get(&rp.name)
+                                                .copied()
+                                                .unwrap_or(1.0);
+                                        load += rp_load;
+                                        *radiant_loads.entry(pl.name.as_str()).or_default() +=
+                                            rp_load.abs();
                                     }
-                                    (pl.name.as_str(), load)
-                                })
-                                .collect();
-                            // Condenser heat recovered into each loop this iteration [W].
-                            let mut heat_recovered_to: HashMap<String, f64> = HashMap::new();
-                            // Heat the heat exchangers put into each source loop
-                            // this iteration [W]; demand loops run first.
-                            let mut hx_heat_into: HashMap<String, f64> = HashMap::new();
-                            step_plant.clear();
+                                }
+                                (pl.name.as_str(), load)
+                            })
+                            .collect();
+                        // Condenser heat recovered into each loop this iteration [W].
+                        let mut heat_recovered_to: HashMap<String, f64> = HashMap::new();
+                        // Heat the heat exchangers put into each source loop
+                        // this iteration [W]; demand loops run first.
+                        let mut hx_heat_into: HashMap<String, f64> = HashMap::new();
+                        step_plant.clear();
 
-                            for &loop_idx in &plant_loop_order {
-                                let plant_loop = &model.plant_loops[loop_idx];
-                                let cp_water = openbse_psychrometrics::water_cp(
-                                    plant_loop.water_conversion_temp(),
-                                );
-                                let loop_delta_t = plant_loop.design_delta_t.max(1.0);
+                        for &loop_idx in &plant_loop_order {
+                            let plant_loop = &model.plant_loops[loop_idx];
+                            let cp_water = openbse_psychrometrics::water_cp(
+                                plant_loop.water_conversion_temp(),
+                            );
+                            let loop_delta_t = plant_loop.design_delta_t.max(1.0);
 
-                                // ── Determine loop load ──────────────────────────
+                            // ── Determine loop load ──────────────────────────
 
-                                let mut total_load = air_side_loads[plant_loop.name.as_str()];
+                            let mut total_load = air_side_loads[plant_loop.name.as_str()];
 
-                                // 2b. Condenser demand: sum heat rejection from chillers
-                                //    whose condenser_plant_loop references this loop.
-                                //    Q_cond = Q_evap + W_compressor + Q_false - Q_recovered
-                                //    (already-simulated chillers from upstream loops in
-                                //    topo order).
-                                let mut condenser_load = 0.0_f64;
-                                for other_loop in &model.plant_loops {
-                                    for eq in &other_loop.supply_equipment {
-                                        if let openbse_io::input::PlantEquipmentInput::Chiller(c) =
-                                            eq
+                            // 2b. Condenser demand: sum heat rejection from chillers
+                            //    whose condenser_plant_loop references this loop.
+                            //    Q_cond = Q_evap + W_compressor + Q_false - Q_recovered
+                            //    (already-simulated chillers from upstream loops in
+                            //    topo order).
+                            let mut condenser_load = 0.0_f64;
+                            for other_loop in &model.plant_loops {
+                                for eq in &other_loop.supply_equipment {
+                                    if let openbse_io::input::PlantEquipmentInput::Chiller(c) = eq {
+                                        if c.condenser_plant_loop.as_deref()
+                                            == Some(plant_loop.name.as_str())
                                         {
-                                            if c.condenser_plant_loop.as_deref()
-                                                == Some(plant_loop.name.as_str())
+                                            if let Some(outputs) =
+                                                hvac_result.component_outputs.get(c.name.as_str())
                                             {
-                                                if let Some(outputs) = hvac_result
-                                                    .component_outputs
-                                                    .get(c.name.as_str())
-                                                {
-                                                    // Cooling, power and any false
-                                                    // load, less heat recovered.
-                                                    condenser_load += outputs
-                                                        .get("condenser_heat_rate")
-                                                        .copied()
-                                                        .unwrap_or(0.0);
-                                                }
+                                                // Cooling, power and any false
+                                                // load, less heat recovered.
+                                                condenser_load += outputs
+                                                    .get("condenser_heat_rate")
+                                                    .copied()
+                                                    .unwrap_or(0.0);
                                             }
                                         }
                                     }
                                 }
+                            }
 
-                                // Combine: condenser demand is always positive (heat rejection).
-                                // If both coil and condenser demand exist, condenser dominates
-                                // direction (this loop is a condenser loop receiving heat).
-                                //
-                                // Heat a heat exchanger moved into this loop is load on
-                                // it: heat for a tower to reject, else heating or cooling.
-                                let hx_in = hx_heat_into
-                                    .get(plant_loop.name.as_str())
+                            // Combine: condenser demand is always positive (heat rejection).
+                            // If both coil and condenser demand exist, condenser dominates
+                            // direction (this loop is a condenser loop receiving heat).
+                            //
+                            // Heat a heat exchanger moved into this loop is load on
+                            // it: heat for a tower to reject, else heating or cooling.
+                            let hx_in = hx_heat_into
+                                .get(plant_loop.name.as_str())
+                                .copied()
+                                .unwrap_or(0.0);
+                            if loop_has_tower(plant_loop) {
+                                condenser_load += hx_in.max(0.0);
+                            } else {
+                                total_load -= hx_in;
+                            }
+                            if condenser_load > 0.0 {
+                                total_load = condenser_load;
+                            }
+
+                            // ── Inject HX source conditions ──────────────────
+                            // Each heat exchanger draws its design flow from its
+                            // source loop at that loop's supply temperature: the
+                            // setpoint less any shortfall, and no colder than a
+                            // tower can make it.
+                            for equip in &plant_loop.supply_equipment {
+                                if let openbse_io::input::PlantEquipmentInput::HeatExchanger(hx) =
+                                    equip
+                                {
+                                    let Some(src_idx) = model
+                                        .plant_loops
+                                        .iter()
+                                        .position(|pl| pl.name == hx.source_loop)
+                                    else {
+                                        continue;
+                                    };
+                                    let src = &model.plant_loops[src_idx];
+                                    let src_temp = if loop_has_tower(src) {
+                                        plant_supply_setpoint(
+                                            src,
+                                            interp_weather.dry_bulb,
+                                            plant_reset_temps[src_idx],
+                                        )
+                                        .max(
+                                            ctx.outdoor_air.t_wb()
+                                                + openbse_components::cooling_tower::MIN_APPROACH,
+                                        )
+                                    } else {
+                                        plant_supply_setpoint(
+                                            src,
+                                            interp_weather.dry_bulb,
+                                            plant_reset_temps[src_idx],
+                                        ) + plant_supply_offset[src_idx]
+                                    };
+                                    if let Some(node_idx) = graph.node_by_name(&hx.name) {
+                                        if let GraphComponent::Plant(component) =
+                                            graph.component_mut(node_idx)
+                                        {
+                                            let src_flow =
+                                                component.design_water_flow_rate().unwrap_or(0.0)
+                                                    * openbse_psychrometrics::water_rho(src_temp);
+                                            component.set_source_conditions(src_temp, src_flow);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Idle equipment reports zero, so it is still visible
+                            // to output files that resolve columns on the first
+                            // timestep; running units overwrite these below.
+                            for equip in &plant_loop.supply_equipment {
+                                hvac_result
+                                    .component_outputs
+                                    .entry(equip.name().to_string())
+                                    .or_insert_with(|| {
+                                        ["electric_power", "fuel_power", "thermal_output"]
+                                            .into_iter()
+                                            .map(|k| (k.to_string(), 0.0))
+                                            .collect()
+                                    });
+                            }
+
+                            // Thermal storage plans every timestep, load or not:
+                            // its charge is cooling the loop's chillers must make.
+                            let mut storage_requests: Vec<(&str, f64)> = Vec::new();
+                            for equip in &plant_loop.supply_equipment {
+                                if let openbse_io::input::PlantEquipmentInput::ThermalStorage(ts) =
+                                    equip
+                                {
+                                    if let Some(GraphComponent::Plant(c)) =
+                                        graph.node_by_name(&ts.name).map(|i| graph.component_mut(i))
+                                    {
+                                        let request =
+                                            c.storage_charge_request((-total_load).max(0.0), &ctx);
+                                        storage_requests.push((ts.name.as_str(), request));
+                                    }
+                                }
+                            }
+                            let storage_charge: f64 = storage_requests.iter().map(|(_, r)| r).sum();
+                            total_load -= storage_charge;
+
+                            // ── Simulate loop equipment ──────────────────────
+                            if total_load.abs() <= 0.0 {
+                                plant_supply_offset[loop_idx] = 0.0;
+                                plant_loop_temps[loop_idx] = None;
+                            }
+                            if total_load.abs() > 0.0 {
+                                // A demand loop carries the water its coils' valves
+                                // draw, plus each radiant panel's load at the loop
+                                // ΔT; a condenser loop carries its load at the ΔT.
+                                let coil_flow = openbse_io::plant::coil_plant_flow(
+                                    &plant_coil_demands[&plant_loop.name],
+                                    &hvac_result.component_outputs,
+                                    &comp_zone_multiplier,
+                                );
+                                let demand_flow = coil_flow
+                                    + radiant_loads
+                                        .get(plant_loop.name.as_str())
+                                        .copied()
+                                        .unwrap_or(0.0)
+                                        / (cp_water * loop_delta_t);
+                                let demand_mass_flow =
+                                    if condenser_load > 0.0 || demand_flow <= 1e-9 {
+                                        total_load.abs() / (cp_water * loop_delta_t)
+                                    } else {
+                                        demand_flow
+                                    };
+                                // The supply side carries its pumps' flow: a
+                                // constant-speed pump moves its design flow and
+                                // the excess bypasses the coils (a condenser
+                                // loop keeps its design-ΔT treatment).
+                                let decoupled = loop_is_decoupled(plant_loop);
+                                let loop_mass_flow = if condenser_load > 0.0 {
+                                    demand_mass_flow
+                                } else {
+                                    supply_side_flow(
+                                        &supply_pumps[loop_idx],
+                                        demand_mass_flow,
+                                        decoupled,
+                                    )
+                                };
+                                if let Some(limit) = pump_flow_limit[loop_idx] {
+                                    if coil_flow > limit && condenser_load <= 0.0 {
+                                        plant_flow_scale[loop_idx] *= limit / coil_flow;
+                                    }
+                                }
+                                // Return water: a condenser returns its design ΔT
+                                // warmer; a demand loop returns what its load did to
+                                // the water it carried.
+                                let effective_plant_sp = plant_supply_setpoint(
+                                    plant_loop,
+                                    interp_weather.dry_bulb,
+                                    plant_reset_temps[loop_idx],
+                                );
+                                let return_dt = if condenser_load > 0.0 {
+                                    loop_delta_t
+                                } else {
+                                    total_load.abs() / (cp_water * loop_mass_flow)
+                                };
+                                let inlet_temp = if condenser_load <= 0.0 && total_load > 0.0 {
+                                    effective_plant_sp - return_dt
+                                } else {
+                                    effective_plant_sp + return_dt
+                                };
+
+                                // Equipment loading — supports Sequential and EqualSplit modes.
+                                // Heat recovered from chillers covers part of a heating
+                                // load before the boilers; pumps still carry the full
+                                // loop flow.
+                                let recovered = heat_recovered_to
+                                    .get(&plant_loop.name)
                                     .copied()
                                     .unwrap_or(0.0);
-                                if loop_has_tower(plant_loop) {
-                                    condenser_load += hx_in.max(0.0);
+                                let mut remaining_load = if total_load > 0.0 {
+                                    (total_load - recovered).max(0.0)
                                 } else {
-                                    total_load -= hx_in;
-                                }
-                                if condenser_load > 0.0 {
-                                    total_load = condenser_load;
-                                }
+                                    total_load
+                                };
+                                let mut current_inlet =
+                                    WaterPort::new(openbse_psychrometrics::FluidState::water(
+                                        inlet_temp,
+                                        loop_mass_flow,
+                                    ));
 
-                                // ── Inject HX source conditions ──────────────────
-                                // Each heat exchanger draws its design flow from its
-                                // source loop at that loop's supply temperature: the
-                                // setpoint less any shortfall, and no colder than a
-                                // tower can make it.
-                                for equip in &plant_loop.supply_equipment {
-                                    if let openbse_io::input::PlantEquipmentInput::HeatExchanger(
-                                        hx,
-                                    ) = equip
-                                    {
-                                        let Some(src_idx) = model
-                                            .plant_loops
-                                            .iter()
-                                            .position(|pl| pl.name == hx.source_loop)
-                                        else {
-                                            continue;
-                                        };
-                                        let src = &model.plant_loops[src_idx];
-                                        let src_temp = if loop_has_tower(src) {
-                                            plant_supply_setpoint(
-                                                src,
-                                                interp_weather.dry_bulb,
-                                                plant_reset_temps[src_idx],
-                                            )
-                                            .max(
-                                                ctx.outdoor_air.t_wb()
-                                                    + openbse_components::cooling_tower::MIN_APPROACH,
-                                            )
-                                        } else {
-                                            plant_supply_setpoint(
-                                                src,
-                                                interp_weather.dry_bulb,
-                                                plant_reset_temps[src_idx],
-                                            ) + plant_supply_offset[src_idx]
-                                        };
-                                        if let Some(node_idx) = graph.node_by_name(&hx.name) {
-                                            if let GraphComponent::Plant(component) =
-                                                graph.component_mut(node_idx)
-                                            {
-                                                let src_flow = component
-                                                    .design_water_flow_rate()
-                                                    .unwrap_or(0.0)
-                                                    * openbse_psychrometrics::water_rho(src_temp);
-                                                component.set_source_conditions(src_temp, src_flow);
-                                            }
+                                // Collect the load-meeting generators for the
+                                // EqualSplit denominator. Only dispatchable
+                                // supply units (boilers, chillers, thermal
+                                // storage, external plant) share the loop load;
+                                // pumps, cooling towers and heat exchangers do
+                                // not meet the loop's primary load and must not
+                                // inflate the denominator (which under-loads the
+                                // chillers/boilers — PLANT-2 / #76).
+                                let energy_equip_names: Vec<String> = plant_loop
+                                    .supply_equipment
+                                    .iter()
+                                    .filter(|eq| {
+                                        matches!(
+                                            eq,
+                                            openbse_io::input::PlantEquipmentInput::Boiler(_)
+                                                | openbse_io::input::PlantEquipmentInput::Chiller(_)
+                                                | openbse_io::input::PlantEquipmentInput::ThermalStorage(_)
+                                                | openbse_io::input::PlantEquipmentInput::ExternalPlant(_)
+                                        )
+                                    })
+                                    .map(|eq| {
+                                        match eq {
+                                        openbse_io::input::PlantEquipmentInput::Boiler(b) => {
+                                            b.name.clone()
                                         }
-                                    }
-                                }
-
-                                // Idle equipment reports zero, so it is still visible
-                                // to output files that resolve columns on the first
-                                // timestep; running units overwrite these below.
-                                for equip in &plant_loop.supply_equipment {
-                                    hvac_result
-                                        .component_outputs
-                                        .entry(equip.name().to_string())
-                                        .or_insert_with(|| {
-                                            ["electric_power", "fuel_power", "thermal_output"]
-                                                .into_iter()
-                                                .map(|k| (k.to_string(), 0.0))
-                                                .collect()
-                                        });
-                                }
-
-                                // Thermal storage plans every timestep, load or not:
-                                // its charge is cooling the loop's chillers must make.
-                                let mut storage_requests: Vec<(&str, f64)> = Vec::new();
-                                for equip in &plant_loop.supply_equipment {
-                                    if let openbse_io::input::PlantEquipmentInput::ThermalStorage(
-                                        ts,
-                                    ) = equip
-                                    {
-                                        if let Some(GraphComponent::Plant(c)) = graph
-                                            .node_by_name(&ts.name)
-                                            .map(|i| graph.component_mut(i))
-                                        {
-                                            let request = c.storage_charge_request(
-                                                (-total_load).max(0.0),
-                                                &ctx,
-                                            );
-                                            storage_requests.push((ts.name.as_str(), request));
+                                        openbse_io::input::PlantEquipmentInput::Chiller(c) => {
+                                            c.name.clone()
                                         }
+                                        openbse_io::input::PlantEquipmentInput::CoolingTower(
+                                            ct,
+                                        ) => ct.name.clone(),
+                                        openbse_io::input::PlantEquipmentInput::HeatExchanger(
+                                            hx,
+                                        ) => hx.name.clone(),
+                                        openbse_io::input::PlantEquipmentInput::Pump(p) => {
+                                            p.name.clone()
+                                        }
+                                        openbse_io::input::PlantEquipmentInput::ThermalStorage(
+                                            ts,
+                                        ) => ts.name.clone(),
+                                        openbse_io::input::PlantEquipmentInput::ExternalPlant(
+                                            e,
+                                        ) => e.name.clone(),
                                     }
-                                }
-                                let storage_charge: f64 =
-                                    storage_requests.iter().map(|(_, r)| r).sum();
-                                total_load -= storage_charge;
+                                    })
+                                    .collect();
 
-                                // ── Simulate loop equipment ──────────────────────
-                                if total_load.abs() <= 0.0 {
-                                    plant_supply_offset[loop_idx] = 0.0;
-                                    plant_loop_temps[loop_idx] = None;
-                                }
-                                if total_load.abs() > 0.0 {
-                                    // A demand loop carries the water its coils' valves
-                                    // draw, plus each radiant panel's load at the loop
-                                    // ΔT; a condenser loop carries its load at the ΔT.
-                                    let coil_flow = openbse_io::plant::coil_plant_flow(
-                                        &plant_coil_demands[&plant_loop.name],
-                                        &hvac_result.component_outputs,
-                                        &comp_zone_multiplier,
-                                    );
-                                    let demand_flow = coil_flow
-                                        + radiant_loads
-                                            .get(plant_loop.name.as_str())
-                                            .copied()
-                                            .unwrap_or(0.0)
-                                            / (cp_water * loop_delta_t);
-                                    let demand_mass_flow =
-                                        if condenser_load > 0.0 || demand_flow <= 1e-9 {
-                                            total_load.abs() / (cp_water * loop_delta_t)
-                                        } else {
-                                            demand_flow
-                                        };
-                                    // The supply side carries its pumps' flow: a
-                                    // constant-speed pump moves its design flow and
-                                    // the excess bypasses the coils (a condenser
-                                    // loop keeps its design-ΔT treatment).
-                                    let decoupled = loop_is_decoupled(plant_loop);
-                                    let loop_mass_flow = if condenser_load > 0.0 {
-                                        demand_mass_flow
-                                    } else {
-                                        supply_side_flow(
-                                            &supply_pumps[loop_idx],
-                                            demand_mass_flow,
-                                            decoupled,
+                                let equal_split = plant_loop.staging_mode
+                                    == openbse_io::input::StagingMode::EqualSplit
+                                    && !energy_equip_names.is_empty();
+                                let is_condenser = condenser_load > 0.0;
+                                // Pump heat in the water this pass [W]. Pumps run
+                                // first, as at the inlet of an E+ supply side, so
+                                // the units after them meet the load with it.
+                                let mut pump_heat = 0.0_f64;
+
+                                // Track whether previous non-pump unit hit staging threshold
+                                let mut prev_plr: f64 = 1.0; // allow first unit to start
+                                                             // Whether the previous non-pump unit was capacity-limited
+                                                             // (delivered less than the load asked of it). A unit derated
+                                                             // below its rated capacity on a hot/high-condenser day is
+                                                             // maxed out yet reads PLR < threshold against its rating; gate
+                                                             // the next stage on this saturation flag so a derated unit
+                                                             // doesn't strand the load (PLANT-1 / #76).
+                                let mut prev_saturated = false;
+                                // Heat the supply units delivered, for the loop check.
+                                let mut delivered_total = 0.0_f64;
+                                // Chillers' cooling and power this pass, for the
+                                // share that charged storage.
+                                let mut chiller_cooling = 0.0_f64;
+                                let mut chiller_power = 0.0_f64;
+
+                                let is_pump_input =
+                                    |eq: &&openbse_io::input::PlantEquipmentInput| {
+                                        matches!(
+                                            eq,
+                                            openbse_io::input::PlantEquipmentInput::Pump(_)
                                         )
                                     };
-                                    if let Some(limit) = pump_flow_limit[loop_idx] {
-                                        if coil_flow > limit && condenser_load <= 0.0 {
-                                            plant_flow_scale[loop_idx] *= limit / coil_flow;
-                                        }
-                                    }
-                                    // Return water: a condenser returns its design ΔT
-                                    // warmer; a demand loop returns what its load did to
-                                    // the water it carried.
-                                    let effective_plant_sp = plant_supply_setpoint(
-                                        plant_loop,
-                                        interp_weather.dry_bulb,
-                                        plant_reset_temps[loop_idx],
+                                // A load-range operation scheme sets each unit's
+                                // load once the pumps' heat is in (E+ range-based
+                                // PlantEquipmentOperation and DistributePlantLoad).
+                                let operation = plant_loop.operation.as_ref();
+                                let mut scheme_loads: Option<HashMap<String, f64>> = None;
+                                let dispatch_order = plant_loop
+                                    .supply_equipment
+                                    .iter()
+                                    .filter(is_pump_input)
+                                    .chain(
+                                        plant_loop
+                                            .supply_equipment
+                                            .iter()
+                                            .filter(|eq| !is_pump_input(eq)),
                                     );
-                                    let return_dt = if condenser_load > 0.0 {
-                                        loop_delta_t
-                                    } else {
-                                        total_load.abs() / (cp_water * loop_mass_flow)
-                                    };
-                                    let inlet_temp = if condenser_load <= 0.0 && total_load > 0.0 {
-                                        effective_plant_sp - return_dt
-                                    } else {
-                                        effective_plant_sp + return_dt
-                                    };
-
-                                    // Equipment loading — supports Sequential and EqualSplit modes.
-                                    // Heat recovered from chillers covers part of a heating
-                                    // load before the boilers; pumps still carry the full
-                                    // loop flow.
-                                    let recovered = heat_recovered_to
-                                        .get(&plant_loop.name)
-                                        .copied()
-                                        .unwrap_or(0.0);
-                                    let mut remaining_load = if total_load > 0.0 {
-                                        (total_load - recovered).max(0.0)
-                                    } else {
-                                        total_load
-                                    };
-                                    let mut current_inlet =
-                                        WaterPort::new(openbse_psychrometrics::FluidState::water(
-                                            inlet_temp,
-                                            loop_mass_flow,
-                                        ));
-
-                                    // Collect the load-meeting generators for the
-                                    // EqualSplit denominator. Only dispatchable
-                                    // supply units (boilers, chillers, thermal
-                                    // storage, external plant) share the loop load;
-                                    // pumps, cooling towers and heat exchangers do
-                                    // not meet the loop's primary load and must not
-                                    // inflate the denominator (which under-loads the
-                                    // chillers/boilers — PLANT-2 / #76).
-                                    let energy_equip_names: Vec<String> = plant_loop
-                                        .supply_equipment
-                                        .iter()
-                                        .filter(|eq| {
-                                            matches!(
-                                                eq,
-                                                openbse_io::input::PlantEquipmentInput::Boiler(_)
-                                                    | openbse_io::input::PlantEquipmentInput::Chiller(_)
-                                                    | openbse_io::input::PlantEquipmentInput::ThermalStorage(_)
-                                                    | openbse_io::input::PlantEquipmentInput::ExternalPlant(_)
-                                            )
-                                        })
-                                        .map(|eq| {
-                                            match eq {
-                                            openbse_io::input::PlantEquipmentInput::Boiler(b) => {
-                                                b.name.clone()
-                                            }
-                                            openbse_io::input::PlantEquipmentInput::Chiller(c) => {
-                                                c.name.clone()
-                                            }
-                                            openbse_io::input::PlantEquipmentInput::CoolingTower(
-                                                ct,
-                                            ) => ct.name.clone(),
-                                            openbse_io::input::PlantEquipmentInput::HeatExchanger(
-                                                hx,
-                                            ) => hx.name.clone(),
-                                            openbse_io::input::PlantEquipmentInput::Pump(p) => {
-                                                p.name.clone()
-                                            }
-                                            openbse_io::input::PlantEquipmentInput::ThermalStorage(
-                                                ts,
-                                            ) => ts.name.clone(),
-                                            openbse_io::input::PlantEquipmentInput::ExternalPlant(
-                                                e,
-                                            ) => e.name.clone(),
-                                        }
-                                        })
-                                        .collect();
-
-                                    let equal_split = plant_loop.staging_mode
-                                        == openbse_io::input::StagingMode::EqualSplit
-                                        && !energy_equip_names.is_empty();
-                                    let is_condenser = condenser_load > 0.0;
-                                    // Pump heat in the water this pass [W]. Pumps run
-                                    // first, as at the inlet of an E+ supply side, so
-                                    // the units after them meet the load with it.
-                                    let mut pump_heat = 0.0_f64;
-
-                                    // Track whether previous non-pump unit hit staging threshold
-                                    let mut prev_plr: f64 = 1.0; // allow first unit to start
-                                                                 // Whether the previous non-pump unit was capacity-limited
-                                                                 // (delivered less than the load asked of it). A unit derated
-                                                                 // below its rated capacity on a hot/high-condenser day is
-                                                                 // maxed out yet reads PLR < threshold against its rating; gate
-                                                                 // the next stage on this saturation flag so a derated unit
-                                                                 // doesn't strand the load (PLANT-1 / #76).
-                                    let mut prev_saturated = false;
-                                    // Heat the supply units delivered, for the loop check.
-                                    let mut delivered_total = 0.0_f64;
-                                    // Chillers' cooling and power this pass, for the
-                                    // share that charged storage.
-                                    let mut chiller_cooling = 0.0_f64;
-                                    let mut chiller_power = 0.0_f64;
-
-                                    let is_pump_input =
-                                        |eq: &&openbse_io::input::PlantEquipmentInput| {
-                                            matches!(
-                                                eq,
-                                                openbse_io::input::PlantEquipmentInput::Pump(_)
-                                            )
-                                        };
-                                    // A load-range operation scheme sets each unit's
-                                    // load once the pumps' heat is in (E+ range-based
-                                    // PlantEquipmentOperation and DistributePlantLoad).
-                                    let operation = plant_loop.operation.as_ref();
-                                    let mut scheme_loads: Option<HashMap<String, f64>> = None;
-                                    let dispatch_order = plant_loop
-                                        .supply_equipment
-                                        .iter()
-                                        .filter(is_pump_input)
-                                        .chain(
-                                            plant_loop
-                                                .supply_equipment
-                                                .iter()
-                                                .filter(|eq| !is_pump_input(eq)),
-                                        );
-                                    for equip in dispatch_order {
-                                        let equip_name = match equip {
+                                for equip in dispatch_order {
+                                    let equip_name = match equip {
                                         openbse_io::input::PlantEquipmentInput::Boiler(b) => {
                                             &b.name
                                         }
@@ -4256,1998 +4311,1923 @@ fn main() -> Result<()> {
                                             e,
                                         ) => &e.name,
                                     };
-                                        let is_pump = matches!(
-                                            equip,
-                                            openbse_io::input::PlantEquipmentInput::Pump(_)
-                                        );
-                                        if let (Some(op), false, None) =
-                                            (operation, is_pump, scheme_loads.as_ref())
+                                    let is_pump = matches!(
+                                        equip,
+                                        openbse_io::input::PlantEquipmentInput::Pump(_)
+                                    );
+                                    if let (Some(op), false, None) =
+                                        (operation, is_pump, scheme_loads.as_ref())
+                                    {
+                                        scheme_loads = Some(operation_scheme_loads(
+                                            op,
+                                            remaining_load.abs(),
+                                            &graph,
+                                        ));
+                                    }
+                                    if !is_pump && operation.is_none() && remaining_load.abs() < 1.0
+                                    {
+                                        break;
+                                    }
+                                    // Sequential staging threshold guard: only start the next
+                                    // non-pump unit if the previous unit's PLR >= threshold —
+                                    // OR if it was capacity-limited (saturated), in which case
+                                    // it is fully loaded even though delivered/rated < threshold
+                                    // (e.g. derated at high condenser temp).
+                                    if !is_pump
+                                        && operation.is_none()
+                                        && plant_loop.staging_mode
+                                            == openbse_io::input::StagingMode::Sequential
+                                        && prev_plr < plant_loop.staging_threshold
+                                        && !prev_saturated
+                                    {
+                                        break;
+                                    }
+                                    if let Some(node_idx) = graph.node_by_name(equip_name) {
+                                        if let GraphComponent::Plant(component) =
+                                            graph.component_mut(node_idx)
                                         {
-                                            scheme_loads = Some(operation_scheme_loads(
-                                                op,
-                                                remaining_load.abs(),
-                                                &graph,
-                                            ));
-                                        }
-                                        if !is_pump
-                                            && operation.is_none()
-                                            && remaining_load.abs() < 1.0
-                                        {
-                                            break;
-                                        }
-                                        // Sequential staging threshold guard: only start the next
-                                        // non-pump unit if the previous unit's PLR >= threshold —
-                                        // OR if it was capacity-limited (saturated), in which case
-                                        // it is fully loaded even though delivered/rated < threshold
-                                        // (e.g. derated at high condenser temp).
-                                        if !is_pump
-                                            && operation.is_none()
-                                            && plant_loop.staging_mode
-                                                == openbse_io::input::StagingMode::Sequential
-                                            && prev_plr < plant_loop.staging_threshold
-                                            && !prev_saturated
-                                        {
-                                            break;
-                                        }
-                                        if let Some(node_idx) = graph.node_by_name(equip_name) {
-                                            if let GraphComponent::Plant(component) =
-                                                graph.component_mut(node_idx)
-                                            {
-                                                let load_before = remaining_load.abs();
-                                                let equip_load = if is_pump {
-                                                    total_load.abs()
-                                                } else if let Some(loads) = &scheme_loads {
-                                                    loads.get(equip_name).copied().unwrap_or(0.0)
-                                                } else if equal_split {
-                                                    load_with_pump_heat(
-                                                        total_load,
-                                                        pump_heat,
-                                                        total_load,
-                                                        is_condenser,
-                                                    )
-                                                    .abs()
-                                                        / energy_equip_names.len() as f64
-                                                } else {
-                                                    remaining_load.abs()
-                                                };
-                                                // Heat-recovery chiller: water returns from the
-                                                // receiving loop at its supply setpoint minus its
-                                                // design ΔT (as that loop is solved), and the loop
-                                                // takes no more than its remaining demand.
-                                                let hr_loop = match equip {
-                                                    openbse_io::input::PlantEquipmentInput::Chiller(
-                                                        c,
-                                                    ) => c.heat_recovery.as_ref().and_then(|hr| {
-                                                        model
-                                                            .plant_loops
-                                                            .iter()
-                                                            .find(|pl| pl.name == hr.plant_loop)
-                                                    }),
-                                                    _ => None,
-                                                };
-                                                if let Some(hr_loop) = hr_loop {
-                                                    let hr_idx = model
+                                            let load_before = remaining_load.abs();
+                                            let equip_load = if is_pump {
+                                                total_load.abs()
+                                            } else if let Some(loads) = &scheme_loads {
+                                                loads.get(equip_name).copied().unwrap_or(0.0)
+                                            } else if equal_split {
+                                                load_with_pump_heat(
+                                                    total_load,
+                                                    pump_heat,
+                                                    total_load,
+                                                    is_condenser,
+                                                )
+                                                .abs()
+                                                    / energy_equip_names.len() as f64
+                                            } else {
+                                                remaining_load.abs()
+                                            };
+                                            // Heat-recovery chiller: water returns from the
+                                            // receiving loop at its supply setpoint minus its
+                                            // design ΔT (as that loop is solved), and the loop
+                                            // takes no more than its remaining demand.
+                                            let hr_loop = match equip {
+                                                openbse_io::input::PlantEquipmentInput::Chiller(
+                                                    c,
+                                                ) => c.heat_recovery.as_ref().and_then(|hr| {
+                                                    model
                                                         .plant_loops
                                                         .iter()
-                                                        .position(|pl| pl.name == hr_loop.name);
-                                                    let supply_temp = plant_supply_setpoint(
-                                                        hr_loop,
-                                                        interp_weather.dry_bulb,
-                                                        hr_idx.and_then(|i| plant_reset_temps[i]),
-                                                    );
-                                                    let demand = air_side_loads
-                                                        [hr_loop.name.as_str()]
-                                                    .max(0.0);
-                                                    let taken = heat_recovered_to
-                                                        .get(&hr_loop.name)
-                                                        .copied()
-                                                        .unwrap_or(0.0);
-                                                    component.set_heat_recovery_conditions(
-                                                        supply_temp
-                                                            - hr_loop.design_delta_t.max(1.0),
-                                                        (demand - taken).max(0.0),
-                                                    );
-                                                }
-                                                component.set_supply_setpoint(effective_plant_sp);
-                                                // A heat exchanger serves either direction,
-                                                // and an external unit is told which, so
-                                                // they take the load's sign: heating
-                                                // positive, cooling (and a condenser loop's
-                                                // rejection) negative. The others know theirs.
-                                                let signed_load = match equip {
-                                                    openbse_io::input::PlantEquipmentInput::HeatExchanger(_)
-                                                    | openbse_io::input::PlantEquipmentInput::ExternalPlant(_) => {
-                                                        if is_condenser || total_load < 0.0 {
-                                                            -equip_load
-                                                        } else {
-                                                            equip_load
-                                                        }
-                                                    }
-                                                    _ => equip_load,
-                                                };
-                                                let demand_side_pump = matches!(
-                                                    equip,
-                                                    openbse_io::input::PlantEquipmentInput::Pump(p)
-                                                        if p.loop_side
-                                                            == openbse_io::input::PumpLoopSide::Demand
+                                                        .find(|pl| pl.name == hr.plant_loop)
+                                                }),
+                                                _ => None,
+                                            };
+                                            if let Some(hr_loop) = hr_loop {
+                                                let hr_idx = model
+                                                    .plant_loops
+                                                    .iter()
+                                                    .position(|pl| pl.name == hr_loop.name);
+                                                let supply_temp = plant_supply_setpoint(
+                                                    hr_loop,
+                                                    interp_weather.dry_bulb,
+                                                    hr_idx.and_then(|i| plant_reset_temps[i]),
                                                 );
-                                                if demand_side_pump {
-                                                    // A secondary pump moves the coils'
-                                                    // water; its heat joins the loop load
-                                                    // below.
-                                                    let demand_inlet = WaterPort::new(
-                                                        openbse_psychrometrics::FluidState::water(
-                                                            current_inlet.state.temp,
-                                                            demand_mass_flow,
-                                                        ),
-                                                    );
-                                                    component.simulate_plant(
-                                                        &demand_inlet,
-                                                        signed_load,
-                                                        &ctx,
-                                                    );
-                                                } else {
-                                                    let outlet = component.simulate_plant(
-                                                        &current_inlet,
-                                                        signed_load,
-                                                        &ctx,
-                                                    );
-                                                    current_inlet = outlet;
-                                                }
-                                                if let openbse_io::input::PlantEquipmentInput::HeatExchanger(hx) = equip {
-                                                    // Heat it gave the demand side came
-                                                    // out of the source loop.
-                                                    *hx_heat_into
-                                                        .entry(hx.source_loop.clone())
-                                                        .or_default() -= component.thermal_output();
-                                                }
-                                                if let Some(hr_loop) = hr_loop {
-                                                    *heat_recovered_to
-                                                        .entry(hr_loop.name.clone())
-                                                        .or_default() += component.heat_recovered();
-                                                }
-
-                                                let delivered = component.thermal_output().abs();
-                                                let mut plant_outputs: HashMap<String, f64> =
-                                                    HashMap::new();
-                                                component.report_outputs(&mut |k, v| {
-                                                    plant_outputs.insert(k.to_string(), v);
-                                                });
-                                                plant_outputs.insert(
-                                                    "electric_power".to_string(),
-                                                    component.power_consumption(),
+                                                let demand =
+                                                    air_side_loads[hr_loop.name.as_str()].max(0.0);
+                                                let taken = heat_recovered_to
+                                                    .get(&hr_loop.name)
+                                                    .copied()
+                                                    .unwrap_or(0.0);
+                                                component.set_heat_recovery_conditions(
+                                                    supply_temp - hr_loop.design_delta_t.max(1.0),
+                                                    (demand - taken).max(0.0),
                                                 );
-                                                plant_outputs.insert(
-                                                    "fuel_power".to_string(),
-                                                    component.fuel_consumption(),
-                                                );
-                                                plant_outputs.insert(
-                                                    "thermal_output".to_string(),
-                                                    delivered,
-                                                );
-                                                hvac_result
-                                                    .component_outputs
-                                                    .insert(equip_name.clone(), plant_outputs);
-
-                                                if !is_pump {
-                                                    delivered_total += delivered;
-                                                    if matches!(
-                                                        equip,
-                                                        openbse_io::input::PlantEquipmentInput::Chiller(_)
-                                                    ) {
-                                                        chiller_cooling += delivered;
-                                                        chiller_power +=
-                                                            component.power_consumption();
-                                                    }
-                                                    let cap = component.rated_capacity();
-                                                    prev_plr = if cap > 0.0 && cap.is_finite() {
-                                                        (delivered / cap).min(1.0)
-                                                    } else if load_before > 1.0 {
-                                                        (delivered / load_before).min(1.0)
-                                                    } else {
-                                                        1.0
-                                                    };
-                                                    // Saturated when it couldn't meet the load
-                                                    // asked of it (capacity-limited this step).
-                                                    prev_saturated = load_before > 1.0
-                                                        && delivered + 1.0 < equip_load;
-                                                }
-
-                                                if is_pump {
-                                                    let q = component.thermal_output();
-                                                    pump_heat += q;
-                                                    remaining_load = load_with_pump_heat(
-                                                        remaining_load,
-                                                        q,
-                                                        total_load,
-                                                        is_condenser,
-                                                    );
-                                                } else if remaining_load > 0.0 {
-                                                    remaining_load -= delivered;
-                                                } else {
-                                                    remaining_load += delivered;
-                                                }
                                             }
-                                        }
-                                    }
-
-                                    plant_loop_temps[loop_idx] = (loop_mass_flow > 0.0)
-                                        .then_some((inlet_temp, current_inlet.state.temp));
-                                    // Store supply conditions for downstream loops
-                                    loop_supply_conditions.insert(
-                                        plant_loop.name.clone(),
-                                        (current_inlet.state.temp, current_inlet.state.mass_flow),
-                                    );
-                                    let recovered_used =
-                                        if total_load > 0.0 { recovered } else { 0.0 };
-                                    // Heat the equipment could not supply leaves the
-                                    // water short of setpoint, which the coils see
-                                    // on the next pass.
-                                    let mut served_load = load_with_pump_heat(
-                                        total_load,
-                                        pump_heat,
-                                        total_load,
-                                        is_condenser,
-                                    );
-                                    let mut unmet =
-                                        (served_load.abs() - delivered_total - recovered_used)
-                                            .clamp(0.0, served_load.abs());
-                                    // Charging comes last: a shortfall cuts it first,
-                                    // and the store keeps only what was made.
-                                    if storage_charge > 0.0 {
-                                        let charged = (storage_charge - unmet).max(0.0);
-                                        let power_share = if chiller_cooling > 0.0 {
-                                            chiller_power * charged / chiller_cooling
-                                        } else {
-                                            0.0
-                                        };
-                                        for &(ts_name, request) in &storage_requests {
-                                            if let Some(GraphComponent::Plant(c)) = graph
-                                                .node_by_name(ts_name)
-                                                .map(|i| graph.component_mut(i))
-                                            {
-                                                let share = request / storage_charge;
-                                                c.set_storage_charge(
-                                                    charged * share,
-                                                    power_share * share,
+                                            component.set_supply_setpoint(effective_plant_sp);
+                                            // A heat exchanger serves either direction,
+                                            // and an external unit is told which, so
+                                            // they take the load's sign: heating
+                                            // positive, cooling (and a condenser loop's
+                                            // rejection) negative. The others know theirs.
+                                            let signed_load = match equip {
+                                                openbse_io::input::PlantEquipmentInput::HeatExchanger(_)
+                                                | openbse_io::input::PlantEquipmentInput::ExternalPlant(_) => {
+                                                    if is_condenser || total_load < 0.0 {
+                                                        -equip_load
+                                                    } else {
+                                                        equip_load
+                                                    }
+                                                }
+                                                _ => equip_load,
+                                            };
+                                            let demand_side_pump = matches!(
+                                                equip,
+                                                openbse_io::input::PlantEquipmentInput::Pump(p)
+                                                    if p.loop_side
+                                                        == openbse_io::input::PumpLoopSide::Demand
+                                            );
+                                            if demand_side_pump {
+                                                // A secondary pump moves the coils'
+                                                // water; its heat joins the loop load
+                                                // below.
+                                                let demand_inlet = WaterPort::new(
+                                                    openbse_psychrometrics::FluidState::water(
+                                                        current_inlet.state.temp,
+                                                        demand_mass_flow,
+                                                    ),
+                                                );
+                                                component.simulate_plant(
+                                                    &demand_inlet,
+                                                    signed_load,
                                                     &ctx,
                                                 );
-                                                if let Some(out) =
-                                                    hvac_result.component_outputs.get_mut(ts_name)
-                                                {
-                                                    out.insert(
-                                                        "electric_power".to_string(),
-                                                        c.power_consumption(),
-                                                    );
-                                                    c.report_outputs(&mut |k, v| {
-                                                        out.insert(k.to_string(), v);
-                                                    });
+                                            } else {
+                                                let outlet = component.simulate_plant(
+                                                    &current_inlet,
+                                                    signed_load,
+                                                    &ctx,
+                                                );
+                                                current_inlet = outlet;
+                                            }
+                                            if let openbse_io::input::PlantEquipmentInput::HeatExchanger(hx) = equip {
+                                                // Heat it gave the demand side came
+                                                // out of the source loop.
+                                                *hx_heat_into
+                                                    .entry(hx.source_loop.clone())
+                                                    .or_default() -= component.thermal_output();
+                                            }
+                                            if let Some(hr_loop) = hr_loop {
+                                                *heat_recovered_to
+                                                    .entry(hr_loop.name.clone())
+                                                    .or_default() += component.heat_recovered();
+                                            }
+
+                                            let delivered = component.thermal_output().abs();
+                                            let mut plant_outputs: HashMap<String, f64> =
+                                                HashMap::new();
+                                            component.report_outputs(&mut |k, v| {
+                                                plant_outputs.insert(k.to_string(), v);
+                                            });
+                                            plant_outputs.insert(
+                                                "electric_power".to_string(),
+                                                component.power_consumption(),
+                                            );
+                                            plant_outputs.insert(
+                                                "fuel_power".to_string(),
+                                                component.fuel_consumption(),
+                                            );
+                                            plant_outputs
+                                                .insert("thermal_output".to_string(), delivered);
+                                            hvac_result
+                                                .component_outputs
+                                                .insert(equip_name.clone(), plant_outputs);
+
+                                            if !is_pump {
+                                                delivered_total += delivered;
+                                                if matches!(
+                                                    equip,
+                                                    openbse_io::input::PlantEquipmentInput::Chiller(
+                                                        _
+                                                    )
+                                                ) {
+                                                    chiller_cooling += delivered;
+                                                    chiller_power += component.power_consumption();
                                                 }
+                                                let cap = component.rated_capacity();
+                                                prev_plr = if cap > 0.0 && cap.is_finite() {
+                                                    (delivered / cap).min(1.0)
+                                                } else if load_before > 1.0 {
+                                                    (delivered / load_before).min(1.0)
+                                                } else {
+                                                    1.0
+                                                };
+                                                // Saturated when it couldn't meet the load
+                                                // asked of it (capacity-limited this step).
+                                                prev_saturated = load_before > 1.0
+                                                    && delivered + 1.0 < equip_load;
+                                            }
+
+                                            if is_pump {
+                                                let q = component.thermal_output();
+                                                pump_heat += q;
+                                                remaining_load = load_with_pump_heat(
+                                                    remaining_load,
+                                                    q,
+                                                    total_load,
+                                                    is_condenser,
+                                                );
+                                            } else if remaining_load > 0.0 {
+                                                remaining_load -= delivered;
+                                            } else {
+                                                remaining_load += delivered;
                                             }
                                         }
-                                        served_load += storage_charge - charged;
-                                        unmet = (unmet - (storage_charge - charged)).max(0.0);
                                     }
-                                    plant_supply_offset[loop_idx] = if is_condenser {
-                                        0.0
-                                    } else {
-                                        let backflow = if decoupled {
-                                            common_pipe_mixing_offset(
-                                                served_load.abs(),
-                                                demand_mass_flow,
-                                                loop_mass_flow,
-                                                cp_water,
-                                            )
-                                        } else {
-                                            0.0
-                                        };
-                                        -total_load.signum()
-                                            * (unmet / (cp_water * loop_mass_flow) + backflow)
-                                    };
-                                    step_plant.push((
-                                        plant_loop.name.clone(),
-                                        served_load,
-                                        delivered_total + recovered_used,
-                                    ));
                                 }
 
-                                // Update entering water temperature for water-source radiant panels
-                                // connected to this plant loop, so the next iteration/timestep
-                                // uses the correct supply temperature.
-                                let supply_temp = loop_supply_conditions
-                                    .get(plant_loop.name.as_str())
-                                    .map(|&(t, _)| t)
-                                    .unwrap_or(plant_loop.design_supply_temp);
-                                for (rp_input, rp) in
-                                    model.radiant_panels.iter().zip(radiant_panels.iter_mut())
-                                {
-                                    if rp_input.plant_loop.as_deref()
-                                        == Some(plant_loop.name.as_str())
-                                    {
-                                        rp.entering_water_temp = supply_temp;
+                                plant_loop_temps[loop_idx] = (loop_mass_flow > 0.0)
+                                    .then_some((inlet_temp, current_inlet.state.temp));
+                                // Store supply conditions for downstream loops
+                                loop_supply_conditions.insert(
+                                    plant_loop.name.clone(),
+                                    (current_inlet.state.temp, current_inlet.state.mass_flow),
+                                );
+                                let recovered_used = if total_load > 0.0 { recovered } else { 0.0 };
+                                // Heat the equipment could not supply leaves the
+                                // water short of setpoint, which the coils see
+                                // on the next pass.
+                                let mut served_load = load_with_pump_heat(
+                                    total_load,
+                                    pump_heat,
+                                    total_load,
+                                    is_condenser,
+                                );
+                                let mut unmet =
+                                    (served_load.abs() - delivered_total - recovered_used)
+                                        .clamp(0.0, served_load.abs());
+                                // Charging comes last: a shortfall cuts it first,
+                                // and the store keeps only what was made.
+                                if storage_charge > 0.0 {
+                                    let charged = (storage_charge - unmet).max(0.0);
+                                    let power_share = if chiller_cooling > 0.0 {
+                                        chiller_power * charged / chiller_cooling
+                                    } else {
+                                        0.0
+                                    };
+                                    for &(ts_name, request) in &storage_requests {
+                                        if let Some(GraphComponent::Plant(c)) = graph
+                                            .node_by_name(ts_name)
+                                            .map(|i| graph.component_mut(i))
+                                        {
+                                            let share = request / storage_charge;
+                                            c.set_storage_charge(
+                                                charged * share,
+                                                power_share * share,
+                                                &ctx,
+                                            );
+                                            if let Some(out) =
+                                                hvac_result.component_outputs.get_mut(ts_name)
+                                            {
+                                                out.insert(
+                                                    "electric_power".to_string(),
+                                                    c.power_consumption(),
+                                                );
+                                                c.report_outputs(&mut |k, v| {
+                                                    out.insert(k.to_string(), v);
+                                                });
+                                            }
+                                        }
                                     }
+                                    served_load += storage_charge - charged;
+                                    unmet = (unmet - (storage_charge - charged)).max(0.0);
                                 }
+                                plant_supply_offset[loop_idx] = if is_condenser {
+                                    0.0
+                                } else {
+                                    let backflow = if decoupled {
+                                        common_pipe_mixing_offset(
+                                            served_load.abs(),
+                                            demand_mass_flow,
+                                            loop_mass_flow,
+                                            cp_water,
+                                        )
+                                    } else {
+                                        0.0
+                                    };
+                                    -total_load.signum()
+                                        * (unmet / (cp_water * loop_mass_flow) + backflow)
+                                };
+                                step_plant.push((
+                                    plant_loop.name.clone(),
+                                    served_load,
+                                    delivered_total + recovered_used,
+                                ));
                             }
 
-                            // Step 2: Deliver HVAC supply air to envelope.
-                            //
-                            // Damp supply conditions to prevent ON/OFF cycling
-                            // oscillation.  Without damping, the zone alternates
-                            // between overcooled/overheated states every iteration,
-                            // never converging.  The 50/50 blend of current and
-                            // previous supply conditions converges to the correct
-                            // equilibrium within 3-4 iterations.  The blend only
-                            // steers the iteration: the final zone solve gets the
-                            // supply the coils produced (corrector, below).
-                            let damped_supply: HashMap<String, (f64, f64, f64)> = if hvac_iter > 0 {
-                                zone_supply_conditions
-                                    .iter()
-                                    .map(|(zn, &(t, m, w))| {
-                                        if let Some(&(pt, pm, pw)) = prev_supply_conditions.get(zn)
-                                        {
-                                            // Enthalpy-correct damping: average mass flow,
-                                            // then compute mixed temperature and humidity
-                                            let avg_m = 0.5 * m + 0.5 * pm;
-                                            let avg_t = if avg_m > 1e-6 {
-                                                (0.5 * m * t + 0.5 * pm * pt) / avg_m
-                                            } else {
-                                                0.5 * t + 0.5 * pt
-                                            };
-                                            let avg_w = if avg_m > 1e-6 {
-                                                (0.5 * m * w + 0.5 * pm * pw) / avg_m
-                                            } else {
-                                                0.5 * w + 0.5 * pw
-                                            };
-                                            (zn.clone(), (avg_t, avg_m, avg_w))
-                                        } else {
-                                            (zn.clone(), (t, m, w))
-                                        }
-                                    })
-                                    .collect()
-                            } else {
-                                zone_supply_conditions.clone()
-                            };
-                            let damping_changed_supply = damped_supply != zone_supply_conditions;
-                            prev_supply_conditions = zone_supply_conditions;
+                            // Update entering water temperature for water-source radiant panels
+                            // connected to this plant loop, so the next iteration/timestep
+                            // uses the correct supply temperature.
+                            let supply_temp = loop_supply_conditions
+                                .get(plant_loop.name.as_str())
+                                .map(|&(t, _)| t)
+                                .unwrap_or(plant_loop.design_supply_temp);
+                            for (rp_input, rp) in
+                                model.radiant_panels.iter().zip(radiant_panels.iter_mut())
+                            {
+                                if rp_input.plant_loop.as_deref() == Some(plant_loop.name.as_str())
+                                {
+                                    rp.entering_water_temp = supply_temp;
+                                }
+                            }
+                        }
 
-                            // Step 1c: Coordinate VRF systems.
-                            //
-                            // VRF operates independently of the air-loop graph.
-                            // The outdoor unit dispatches indoor units based on
-                            // current zone temperatures and setpoints.
-                            let vrf_loads: HashMap<String, f64> = if vrf_systems.is_empty() {
-                                HashMap::new()
-                            } else {
-                                vrf_zone_loads(
-                                    &vrf_systems,
-                                    &env.zones,
-                                    &zone_heating_setpoints,
-                                    zone_cooling_setpoints,
-                                )
-                                .into_iter()
-                                .map(|(zone, (_, load))| {
-                                    let held = match vrf_modes.get(&zone) {
-                                        Some(openbse_components::vrf::VrfMode::Heating) => {
-                                            load.max(0.0)
-                                        }
-                                        Some(openbse_components::vrf::VrfMode::Cooling) => {
-                                            load.min(0.0)
-                                        }
-                                        _ => 0.0,
-                                    };
-                                    (zone, held)
+                        // Step 2: Deliver HVAC supply air to envelope.
+                        //
+                        // Damp supply conditions to prevent ON/OFF cycling
+                        // oscillation.  Without damping, the zone alternates
+                        // between overcooled/overheated states every iteration,
+                        // never converging.  The 50/50 blend of current and
+                        // previous supply conditions converges to the correct
+                        // equilibrium within 3-4 iterations.  The blend only
+                        // steers the iteration: the final zone solve gets the
+                        // supply the coils produced (corrector, below).
+                        let damped_supply: HashMap<String, (f64, f64, f64)> = if hvac_iter > 0 {
+                            zone_supply_conditions
+                                .iter()
+                                .map(|(zn, &(t, m, w))| {
+                                    if let Some(&(pt, pm, pw)) = prev_supply_conditions.get(zn) {
+                                        // Enthalpy-correct damping: average mass flow,
+                                        // then compute mixed temperature and humidity
+                                        let avg_m = 0.5 * m + 0.5 * pm;
+                                        let avg_t = if avg_m > 1e-6 {
+                                            (0.5 * m * t + 0.5 * pm * pt) / avg_m
+                                        } else {
+                                            0.5 * t + 0.5 * pt
+                                        };
+                                        let avg_w = if avg_m > 1e-6 {
+                                            (0.5 * m * w + 0.5 * pm * pw) / avg_m
+                                        } else {
+                                            0.5 * w + 0.5 * pw
+                                        };
+                                        (zn.clone(), (avg_t, avg_m, avg_w))
+                                    } else {
+                                        (zn.clone(), (t, m, w))
+                                    }
                                 })
                                 .collect()
-                            };
-                            for (odu, idu_vec) in &mut vrf_systems {
-                                odu.coordinate(
-                                    idu_vec,
-                                    &ctx.outdoor_air,
-                                    &current_zone_temps,
-                                    &zone_humidity_ratios,
-                                    &vrf_loads,
-                                );
-                                // Record compressor energy in hvac_result outputs,
-                                // with the heating-mode share so end uses split
-                                // correctly (power is allocated to indoor units).
-                                // Recorded even when off so the outdoor unit is
-                                // always visible to custom output files.
-                                let heating_power: f64 = idu_vec
-                                    .iter()
-                                    .filter(|iu| {
-                                        iu.mode == openbse_components::vrf::VrfMode::Heating
-                                    })
-                                    .map(|iu| iu.power)
-                                    .sum();
-                                let outs = hvac_result
-                                    .component_outputs
-                                    .entry(odu.name.clone())
-                                    .or_default();
-                                outs.insert("electric_power".to_string(), odu.compressor_power);
-                                outs.insert("heating_electric_power".to_string(), heating_power);
-                            }
+                        } else {
+                            zone_supply_conditions.clone()
+                        };
+                        let damping_changed_supply = damped_supply != zone_supply_conditions;
+                        prev_supply_conditions = zone_supply_conditions;
 
-                            let mut hvac_conds = ZoneHvacConditions::default();
-                            set_zone_supply(
-                                &mut hvac_conds,
-                                &damped_supply,
-                                &env.zones,
+                        // Step 1c: Coordinate VRF systems.
+                        //
+                        // VRF operates independently of the air-loop graph.
+                        // The outdoor unit dispatches indoor units based on
+                        // current zone temperatures and setpoints.
+                        let vrf_loads: HashMap<String, f64> = if vrf_systems.is_empty() {
+                            HashMap::new()
+                        } else {
+                            vrf_zone_loads(
                                 &vrf_systems,
-                            );
-
-                            // Tell the envelope which zones take their outdoor
-                            // air through a loop; the rest take it directly.
-                            hvac_conds.oa_handled_by_hvac =
-                                zones_with_hvac_outdoor_air(&loop_infos);
-                            // Pass setpoints so envelope can compute ideal loads at setpoint
-                            hvac_conds.cooling_setpoints = zone_cooling_setpoints.clone();
-                            hvac_conds.heating_setpoints = zone_heating_setpoints.clone();
-
-                            // ── Radiant Panel Gains ───────────────────────────────
-                            // The radiant share goes to the zone surfaces, the
-                            // convective share to the zone air.
-                            for rp in &radiant_panels {
-                                *hvac_conds.radiant_gains.entry(rp.zone.clone()).or_default() +=
-                                    rp.radiant_output;
-                                *hvac_conds
-                                    .other_sensible_gains
-                                    .entry(rp.zone.clone())
-                                    .or_default() += rp.convective_output;
-                            }
-
-                            // ── Duct distribution losses → ambient zone (#70) ──────
-                            // Deposit each duct's conduction loss and leaked supply
-                            // air (sensible + moisture) into the zone surrounding it.
-                            // The duct already removed these from the supply stream;
-                            // here they re-enter the (usually unconditioned) ambient
-                            // zone, closing the energy/moisture balance. The duct reads
-                            // that zone's temperature as its ambient each iteration, so
-                            // the coupling converges within the HVAC iteration loop.
-                            for (duct_name, ambient_zone) in &duct_ambient_zones {
-                                let Some(outputs) = hvac_result.component_outputs.get(duct_name)
-                                else {
-                                    continue;
-                                };
-                                let cond_loss =
-                                    outputs.get("conduction_loss").copied().unwrap_or(0.0);
-                                let leak_flow = outputs.get("leakage_loss").copied().unwrap_or(0.0);
-                                let t_inlet =
-                                    outputs.get("inlet_temperature").copied().unwrap_or(0.0);
-                                let w_inlet =
-                                    outputs.get("inlet_humidity_ratio").copied().unwrap_or(0.0);
-                                // One duct instance per loop instance; its ambient zone may
-                                // have a different number of instances to share the heat.
-                                let duct_mult =
-                                    comp_zone_multiplier.get(duct_name).copied().unwrap_or(1.0);
-                                let ambient_mult =
-                                    zone_multipliers.get(ambient_zone).copied().unwrap_or(1) as f64;
-                                let zmult = duct_mult / ambient_mult;
-                                let t_zone = current_zone_temps
-                                    .get(ambient_zone)
-                                    .copied()
-                                    .unwrap_or(t_inlet);
-                                let w_zone = zone_humidity_ratios
-                                    .get(ambient_zone)
-                                    .copied()
-                                    .unwrap_or(w_inlet);
-                                let cp = openbse_psychrometrics::cp_air_fn_w(w_inlet);
-                                let h_fg = openbse_psychrometrics::hg_air_fn_tdb(t_zone);
-                                // Conduction heat lost from the air enters the zone, plus
-                                // the sensible heat carried by leaked air relative to zone.
-                                let sensible =
-                                    (cond_loss + leak_flow * cp * (t_inlet - t_zone)) * zmult;
-                                // Moisture carried by leaked air relative to zone air.
-                                let latent = leak_flow * (w_inlet - w_zone) * h_fg * zmult;
-                                *hvac_conds
-                                    .other_sensible_gains
-                                    .entry(ambient_zone.clone())
-                                    .or_default() += sensible;
-                                *hvac_conds
-                                    .other_latent_gains
-                                    .entry(ambient_zone.clone())
-                                    .or_default() += latent;
-                            }
-
-                            add_zone_gains(&mut hvac_conds, &dhw_zone_gains);
-
-                            // Contained hot-aisle heat goes straight to the CRAC/CRAH
-                            // return, which the coil has just cooled; it is not a gain
-                            // to the room air (#62).
-                            for (zone_name, ret) in &dc_returns {
-                                let served = damped_supply
-                                    .get(zone_name)
-                                    .is_some_and(|&(_, m, _)| m > 1.0e-6);
-                                if served {
-                                    *hvac_conds
-                                        .other_sensible_gains
-                                        .entry(zone_name.clone())
-                                        .or_default() -= ret.bypass_heat;
-                                }
-                            }
-                            // Likewise the lights heat the return air carried off
-                            // (#51): the loops' coils and relief air took it.
-                            for (zone_name, &(rise, cp)) in &lighting_rises {
-                                let m = zone_return_flows.get(zone_name).copied().unwrap_or(0.0);
-                                *hvac_conds
-                                    .other_sensible_gains
-                                    .entry(zone_name.clone())
-                                    .or_default() -= m * cp * rise;
-                            }
-                            // And what the air leaving a stratified zone carries
-                            // above the mean (#225), whichever system it leaves by:
-                            // unlike lighting heat this isn't limited to return ducts,
-                            // since every air-side unit draws at the return height.
-                            for (zone_name, &(rise, cp)) in &stratified_rises {
-                                let m = prev_supply_conditions
-                                    .get(zone_name)
-                                    .map_or(0.0, |&(_, m, _)| m);
-                                *hvac_conds
-                                    .other_sensible_gains
-                                    .entry(zone_name.clone())
-                                    .or_default() -= m * cp * rise;
-                            }
-                            return_air_flows = zone_return_flows;
-
-                            undamped_conds = damping_changed_supply.then(|| {
-                                let mut conds = hvac_conds.clone();
-                                set_zone_supply(
-                                    &mut conds,
-                                    &prev_supply_conditions,
-                                    &env.zones,
-                                    &vrf_systems,
-                                );
-                                conds
-                            });
-
-                            // Step 3: Solve envelope with HVAC supply
-                            let env_result = env.solve_timestep(&ctx, &interp_weather, &hvac_conds);
-
-                            // Next iteration's panel output: this one's plus the load
-                            // the zone still needs to reach setpoint. The zone air
-                            // sees less than a unit change of output (the radiant
-                            // share reaches it only through the surfaces), so the
-                            // correction approaches the load from one side.
-                            if !radiant_panels.is_empty() {
-                                panel_loads = radiant_panel_loads(
-                                    &radiant_panels,
-                                    &radiant_panel_zone_loads(
-                                        &radiant_panels,
-                                        &env.zones,
-                                        &zone_heating_setpoints,
-                                        zone_cooling_setpoints,
-                                        |rp| rp.thermal_output_to_zone,
-                                    ),
-                                    &env_result.zone_temps,
-                                );
-                            }
-
-                            step_delivery = hvac_delivery(
                                 &env.zones,
-                                &prev_supply_conditions,
-                                &vrf_systems,
-                                &radiant_panels,
-                                &hvac_conds,
-                            );
-
-                            // Step 4: Check convergence — did zone temps change?
-                            let (worst_zone, max_delta) = env_result
-                                .zone_temps
-                                .iter()
-                                .map(|(name, &new_temp)| {
-                                    let old_temp =
-                                        current_zone_temps.get(name).copied().unwrap_or(new_temp);
-                                    (name, (new_temp - old_temp).abs())
-                                })
-                                .fold((None, 0.0_f64), |(wz, wd), (name, d)| {
-                                    if d > wd {
-                                        (Some(name), d)
-                                    } else {
-                                        (wz, wd)
+                                &zone_heating_setpoints,
+                                zone_cooling_setpoints,
+                            )
+                            .into_iter()
+                            .map(|(zone, (_, load))| {
+                                let held = match vrf_modes.get(&zone) {
+                                    Some(openbse_components::vrf::VrfMode::Heating) => {
+                                        load.max(0.0)
                                     }
-                                });
-                            step_convergence =
-                                Some((false, worst_zone.map(|z| (z.clone(), max_delta))));
-
-                            // Update zone temps for next HVAC iteration.
-                            // AHU-level controls (SAT reset, economizer) use
-                            // converging zone temps.  Terminal control signals
-                            // use FROZEN initial_zone_temps (set before the loop)
-                            // to prevent oscillation.
-                            current_zone_temps = env_result
-                                .zone_temps
+                                    Some(openbse_components::vrf::VrfMode::Cooling) => {
+                                        load.min(0.0)
+                                    }
+                                    _ => 0.0,
+                                };
+                                (zone, held)
+                            })
+                            .collect()
+                        };
+                        for (odu, idu_vec) in &mut vrf_systems {
+                            odu.coordinate(
+                                idu_vec,
+                                &ctx.outdoor_air,
+                                &current_zone_temps,
+                                &zone_humidity_ratios,
+                                &vrf_loads,
+                            );
+                            // Record compressor energy in hvac_result outputs,
+                            // with the heating-mode share so end uses split
+                            // correctly (power is allocated to indoor units).
+                            // Recorded even when off so the outdoor unit is
+                            // always visible to custom output files.
+                            let heating_power: f64 = idu_vec
                                 .iter()
-                                .map(|(k, &v)| (k.clone(), v))
-                                .collect();
-                            // Update ideal loads from the envelope so the NEXT
-                            // HVAC iteration uses CURRENT conditions instead of
-                            // stale previous-timestep loads.  This prevents the
-                            // system from over/under-delivering during transitions
-                            // (e.g., morning solar gain reducing heating need).
-                            // E+ recomputes loads every iteration — matching that
-                            // approach eliminates the oscillation seen with frozen loads.
-                            //
-                            // The load is from the air's start-of-step history, as
-                            // E+'s predictor computes it (#170, #192). The envelope's
-                            // own ideal loads use this iteration's solved temperature
-                            // as the newest history value, which is right for the next
-                            // timestep but not within the iteration: a zone that ended
-                            // an iteration just past setpoint read no load, so on/off
-                            // units flipped every iteration.
-                            for z in &env.zones {
-                                if z.input.conditioned {
-                                    let name = &z.input.name;
-                                    let to_heat = zone_heating_setpoints
-                                        .get(name)
-                                        .map_or(z.load_to_heating_setpoint, |&sp| {
-                                            z.ideal_load_line.at(sp)
-                                        });
-                                    let cooling = zone_cooling_setpoints
-                                        .get(name)
-                                        .map_or(z.ideal_cooling_load, |&sp| {
-                                            (-z.ideal_load_line.at(sp)).max(0.0)
-                                        });
-                                    current_heating_loads.insert(name.clone(), to_heat.max(0.0));
-                                    loads_to_heating_sp.insert(name.clone(), to_heat);
-                                    let to_cool = zone_cooling_setpoints
-                                        .get(name)
-                                        .map_or(-z.ideal_cooling_load, |&sp| {
-                                            z.ideal_load_line.at(sp)
-                                        });
-                                    loads_to_cooling_sp.insert(name.clone(), to_cool);
-                                    current_cooling_loads.insert(name.clone(), cooling);
-                                }
-                            }
+                                .filter(|iu| iu.mode == openbse_components::vrf::VrfMode::Heating)
+                                .map(|iu| iu.power)
+                                .sum();
+                            let outs = hvac_result
+                                .component_outputs
+                                .entry(odu.name.clone())
+                                .or_default();
+                            outs.insert("electric_power".to_string(), odu.compressor_power);
+                            outs.insert("heating_electric_power".to_string(), heating_power);
+                        }
 
-                            // Refresh the mode predictor ONCE, from this first
-                            // envelope solve, so it reflects the current timestep's
-                            // gains and weather (#190), as E+'s calcPredictedSystemLoad
-                            // does. It is then held: temp_no_hvac depends on surface
-                            // temps, which change with zone temp, so updating it
-                            // inside the iteration flips the mode between heating and
-                            // deadband (non-convergence).
-                            let refresh_predictor =
-                                model.simulation.current_timestep_predictor && hvac_iter == 0;
-                            if refresh_predictor {
-                                for z in &env.zones {
-                                    predictor_no_hvac_temps
-                                        .insert(z.input.name.clone(), z.temp_no_hvac);
-                                }
-                                vrf_modes = vrf_zone_loads(
-                                    &vrf_systems,
+                        let mut hvac_conds = ZoneHvacConditions::default();
+                        set_zone_supply(&mut hvac_conds, &damped_supply, &env.zones, &vrf_systems);
+
+                        // Tell the envelope which zones take their outdoor
+                        // air through a loop; the rest take it directly.
+                        hvac_conds.oa_handled_by_hvac = zones_with_hvac_outdoor_air(&loop_infos);
+                        // Pass setpoints so envelope can compute ideal loads at setpoint
+                        hvac_conds.cooling_setpoints = zone_cooling_setpoints.clone();
+                        hvac_conds.heating_setpoints = zone_heating_setpoints.clone();
+
+                        // ── Radiant Panel Gains ───────────────────────────────
+                        // The radiant share goes to the zone surfaces, the
+                        // convective share to the zone air.
+                        for rp in &radiant_panels {
+                            *hvac_conds.radiant_gains.entry(rp.zone.clone()).or_default() +=
+                                rp.radiant_output;
+                            *hvac_conds
+                                .other_sensible_gains
+                                .entry(rp.zone.clone())
+                                .or_default() += rp.convective_output;
+                        }
+
+                        // ── Duct distribution losses → ambient zone (#70) ──────
+                        // Deposit each duct's conduction loss and leaked supply
+                        // air (sensible + moisture) into the zone surrounding it.
+                        // The duct already removed these from the supply stream;
+                        // here they re-enter the (usually unconditioned) ambient
+                        // zone, closing the energy/moisture balance. The duct reads
+                        // that zone's temperature as its ambient each iteration, so
+                        // the coupling converges within the HVAC iteration loop.
+                        for (duct_name, ambient_zone) in &duct_ambient_zones {
+                            let Some(outputs) = hvac_result.component_outputs.get(duct_name) else {
+                                continue;
+                            };
+                            let cond_loss = outputs.get("conduction_loss").copied().unwrap_or(0.0);
+                            let leak_flow = outputs.get("leakage_loss").copied().unwrap_or(0.0);
+                            let t_inlet = outputs.get("inlet_temperature").copied().unwrap_or(0.0);
+                            let w_inlet =
+                                outputs.get("inlet_humidity_ratio").copied().unwrap_or(0.0);
+                            // One duct instance per loop instance; its ambient zone may
+                            // have a different number of instances to share the heat.
+                            let duct_mult =
+                                comp_zone_multiplier.get(duct_name).copied().unwrap_or(1.0);
+                            let ambient_mult =
+                                zone_multipliers.get(ambient_zone).copied().unwrap_or(1) as f64;
+                            let zmult = duct_mult / ambient_mult;
+                            let t_zone = current_zone_temps
+                                .get(ambient_zone)
+                                .copied()
+                                .unwrap_or(t_inlet);
+                            let w_zone = zone_humidity_ratios
+                                .get(ambient_zone)
+                                .copied()
+                                .unwrap_or(w_inlet);
+                            let cp = openbse_psychrometrics::cp_air_fn_w(w_inlet);
+                            let h_fg = openbse_psychrometrics::hg_air_fn_tdb(t_zone);
+                            // Conduction heat lost from the air enters the zone, plus
+                            // the sensible heat carried by leaked air relative to zone.
+                            let sensible =
+                                (cond_loss + leak_flow * cp * (t_inlet - t_zone)) * zmult;
+                            // Moisture carried by leaked air relative to zone air.
+                            let latent = leak_flow * (w_inlet - w_zone) * h_fg * zmult;
+                            *hvac_conds
+                                .other_sensible_gains
+                                .entry(ambient_zone.clone())
+                                .or_default() += sensible;
+                            *hvac_conds
+                                .other_latent_gains
+                                .entry(ambient_zone.clone())
+                                .or_default() += latent;
+                        }
+
+                        add_zone_gains(&mut hvac_conds, &dhw_zone_gains);
+
+                        // Contained hot-aisle heat goes straight to the CRAC/CRAH
+                        // return, which the coil has just cooled; it is not a gain
+                        // to the room air (#62).
+                        for (zone_name, ret) in &dc_returns {
+                            let served = damped_supply
+                                .get(zone_name)
+                                .is_some_and(|&(_, m, _)| m > 1.0e-6);
+                            if served {
+                                *hvac_conds
+                                    .other_sensible_gains
+                                    .entry(zone_name.clone())
+                                    .or_default() -= ret.bypass_heat;
+                            }
+                        }
+                        // Likewise the lights heat the return air carried off
+                        // (#51): the loops' coils and relief air took it.
+                        for (zone_name, &(rise, cp)) in &lighting_rises {
+                            let m = zone_return_flows.get(zone_name).copied().unwrap_or(0.0);
+                            *hvac_conds
+                                .other_sensible_gains
+                                .entry(zone_name.clone())
+                                .or_default() -= m * cp * rise;
+                        }
+                        // And what the air leaving a stratified zone carries
+                        // above the mean (#225), whichever system it leaves by:
+                        // unlike lighting heat this isn't limited to return ducts,
+                        // since every air-side unit draws at the return height.
+                        for (zone_name, &(rise, cp)) in &stratified_rises {
+                            let m = prev_supply_conditions
+                                .get(zone_name)
+                                .map_or(0.0, |&(_, m, _)| m);
+                            *hvac_conds
+                                .other_sensible_gains
+                                .entry(zone_name.clone())
+                                .or_default() -= m * cp * rise;
+                        }
+                        return_air_flows = zone_return_flows;
+
+                        undamped_conds = damping_changed_supply.then(|| {
+                            let mut conds = hvac_conds.clone();
+                            set_zone_supply(
+                                &mut conds,
+                                &prev_supply_conditions,
+                                &env.zones,
+                                &vrf_systems,
+                            );
+                            conds
+                        });
+
+                        // Step 3: Solve envelope with HVAC supply
+                        let env_result = env.solve_timestep(&ctx, &interp_weather, &hvac_conds);
+
+                        // Next iteration's panel output: this one's plus the load
+                        // the zone still needs to reach setpoint. The zone air
+                        // sees less than a unit change of output (the radiant
+                        // share reaches it only through the surfaces), so the
+                        // correction approaches the load from one side.
+                        if !radiant_panels.is_empty() {
+                            panel_loads = radiant_panel_loads(
+                                &radiant_panels,
+                                &radiant_panel_zone_loads(
+                                    &radiant_panels,
                                     &env.zones,
                                     &zone_heating_setpoints,
                                     zone_cooling_setpoints,
-                                )
-                                .into_iter()
-                                .map(|(zone, (mode, _))| (zone, mode))
-                                .collect();
-                            }
-
-                            final_hvac_result = Some(hvac_result);
-                            final_env_result = Some(env_result);
-
-                            // A refreshed predictor may call for a different mode,
-                            // so the first iteration never counts as converged.
-                            if max_delta <= HVAC_CONV_TOL && !refresh_predictor {
-                                step_convergence = Some((true, None));
-                                break;
-                            }
-                        }
-
-                        // Corrector (#166): the coils, plant and fuel are booked
-                        // from the last iteration, so the zones must receive that
-                        // iteration's supply, not its blend with the one before.
-                        // As in EnergyPlus (HVACManager: predict, SimHVAC, then
-                        // correct the zone air once with the final supply), the
-                        // zone solve after the iteration uses the undamped supply.
-                        if let Some(conds) = undamped_conds {
-                            final_env_result =
-                                Some(env.solve_timestep(&ctx, &interp_weather, &conds));
-                            step_delivery = hvac_delivery(
-                                &env.zones,
-                                &prev_supply_conditions,
-                                &vrf_systems,
-                                &radiant_panels,
-                                &conds,
+                                    |rp| rp.thermal_output_to_zone,
+                                ),
+                                &env_result.zone_temps,
                             );
                         }
 
-                        (final_env_result.unwrap(), final_hvac_result.unwrap())
-                    };
-
-                    // Update BDF history ONCE after HVAC convergence.
-                    // Must not happen inside the HVAC iteration loop — that
-                    // would corrupt the backward-difference extrapolation.
-                    env.update_bdf_history();
-                    if let Some(tracker) = &mut warmup_tracker {
-                        tracker.record_zones(((warmup_hour - 1) / 24) as usize, &env.zones);
-                        // BDF3 can amplify oscillations in zones with slow surfaces
-                        // (time constants > 5 days); warmup doesn't need its accuracy.
-                        env.cap_bdf_order(1);
-                    }
-
-                    // ── Run-time checks (#160) ─────────────────────────────
-                    // Read the converged state; nothing here changes it. Warmup
-                    // repeats aren't part of the run, so only its fatal holds count.
-                    if in_warmup {
-                        if let Some(fatal) = env.diagnostics.fatal.take() {
-                            checks.envelope("warmup", env.diagnostics.take());
-                            checks.report(&mut validation);
-                            return Err(stop_on_severe(&mut validation, &err_path, vec![fatal]));
-                        }
-                    } else {
-                        let now = openbse_envelope::diagnostics::StepTime::from_ctx(&ctx);
-                        let dt_h = dt / 3600.0;
-                        for z in &env.zones {
-                            checks.zone_air(&z.input.name, &z.air_balance, dt_h, now);
-                        }
-                        for (zone, sent, received) in &step_delivery {
-                            checks.delivery(zone, *sent, *received, dt_h, now);
-                        }
-                        for (plant_loop, demand, delivered) in &step_plant {
-                            checks.plant_loop(plant_loop, *demand, *delivered, dt_h, now);
-                        }
-                        if let Some((converged, worst)) = &step_convergence {
-                            checks.hvac_iteration(
-                                *converged,
-                                worst.as_ref().map(|(z, d)| (z.as_str(), *d)),
-                                now,
-                            );
-                        }
-                        checks.components(&hvac_result.component_outputs, dt_h, now);
-                        if let Some(flows) = hvac_result.component_outputs.get("__air_loop_mass__")
-                        {
-                            for (key, &supplied) in flows {
-                                if let Some(air_loop) = key.strip_suffix("|supplied") {
-                                    let passed = flows
-                                        .get(&format!("{air_loop}|passed"))
-                                        .copied()
-                                        .unwrap_or(0.0);
-                                    checks.air_loop_mass(air_loop, supplied, passed, now);
-                                }
-                            }
-                        }
-                        checks.states(&hvac_result.component_outputs, now);
-                        if let Some(fatal) = env.diagnostics.fatal.take() {
-                            checks.envelope("run period", env.diagnostics.take());
-                            checks.report(&mut validation);
-                            return Err(stop_on_severe(&mut validation, &err_path, vec![fatal]));
-                        }
-                        let component_failures = graph.fatal_errors();
-                        if !component_failures.is_empty() {
-                            checks.report(&mut validation);
-                            return Err(stop_on_severe(
-                                &mut validation,
-                                &err_path,
-                                component_failures,
-                            ));
-                        }
-                    }
-
-                    // ── Assemble timestep result ──────────────────────────
-                    let mut result = hvac_result;
-
-                    result
-                        .component_outputs
-                        .entry("Weather".to_string())
-                        .or_default()
-                        .insert("outdoor_temp".to_string(), t_outdoor);
-
-                    for (zone_name, outputs) in env_result.zone_outputs {
-                        result.component_outputs.insert(zone_name, outputs);
-                    }
-                    for (name, &temp) in &env_result.zone_temps {
-                        result
-                            .component_outputs
-                            .entry(name.clone())
-                            .or_default()
-                            .insert("zone_temp".to_string(), temp);
-                    }
-                    for (name, &load) in &env_result.zone_heating_loads {
-                        result
-                            .component_outputs
-                            .entry(name.clone())
-                            .or_default()
-                            .insert("heating_load".to_string(), load);
-                    }
-                    for (name, &load) in &env_result.zone_cooling_loads {
-                        result
-                            .component_outputs
-                            .entry(name.clone())
-                            .or_default()
-                            .insert("cooling_load".to_string(), load);
-                    }
-
-                    // ── Zone-aggregated + per-surface outputs ──────────────
-                    {
-                        let mut zone_solar: HashMap<String, f64> = HashMap::new();
-                        let mut zone_cond: HashMap<String, f64> = HashMap::new();
-                        let mut zone_win_cond: HashMap<String, f64> = HashMap::new();
-                        for surface in &env.surfaces {
-                            let zn = &surface.input.zone;
-                            if !zn.is_empty() {
-                                *zone_solar.entry(zn.clone()).or_default() +=
-                                    surface.transmitted_solar;
-                                if surface.is_window {
-                                    *zone_win_cond.entry(zn.clone()).or_default() +=
-                                        surface.q_conv_inside * surface.net_area;
-                                } else {
-                                    *zone_cond.entry(zn.clone()).or_default() +=
-                                        surface.q_cond_inside * surface.net_area;
-                                }
-                            }
-
-                            // Per-surface outputs: conduction [W], temps [°C],
-                            // incident solar [W/m²], transmitted solar [W]
-                            let sname = format!("Surf:{}", surface.input.name);
-                            let sout = result.component_outputs.entry(sname).or_default();
-                            sout.insert(
-                                "cond_inside".to_string(),
-                                surface.q_cond_inside * surface.net_area,
-                            );
-                            sout.insert("temp_inside".to_string(), surface.temp_inside);
-                            sout.insert("temp_outside".to_string(), surface.temp_outside);
-                            sout.insert("incident_solar".to_string(), surface.incident_solar);
-                            // Per-surface convection to zone air [W]:
-                            // h_conv × A × (T_surface − T_zone). This is the heat
-                            // that actually enters the zone air balance from this
-                            // surface. For comparison with E+ surface-level outputs.
-                            let zi = env.zone_index.get(&surface.input.zone).copied();
-                            let t_z = zi
-                                .and_then(|i| env.zones.get(i))
-                                .map(|z| z.temp)
-                                .unwrap_or(21.0);
-                            sout.insert(
-                                "conv_to_zone".to_string(),
-                                surface.h_conv_inside
-                                    * surface.net_area
-                                    * (surface.temp_inside - t_z),
-                            );
-                            sout.insert("h_conv_inside".to_string(), surface.h_conv_inside);
-                            if surface.is_window {
-                                sout.insert(
-                                    "transmitted_solar".to_string(),
-                                    surface.transmitted_solar,
-                                );
-                                sout.insert(
-                                    "conv_inside".to_string(),
-                                    surface.q_conv_inside * surface.net_area,
-                                );
-                            }
-                        }
-                        for (zn, val) in &zone_solar {
-                            result
-                                .component_outputs
-                                .entry(zn.clone())
-                                .or_default()
-                                .insert("transmitted_solar".to_string(), *val);
-                        }
-                        for (zn, val) in &zone_cond {
-                            result
-                                .component_outputs
-                                .entry(zn.clone())
-                                .or_default()
-                                .insert("opaque_conduction".to_string(), *val);
-                        }
-                        for (zn, val) in &zone_win_cond {
-                            result
-                                .component_outputs
-                                .entry(zn.clone())
-                                .or_default()
-                                .insert("window_conduction".to_string(), *val);
-                        }
-                    }
-
-                    // ── Build output snapshot ─────────────────────────────
-                    let mut snapshot = OutputSnapshot::new(month, day, hour, sub, dt);
-
-                    snapshot.site_outdoor_temperature = t_outdoor;
-                    snapshot.site_wind_speed = interp_weather.wind_speed;
-                    snapshot.site_direct_normal_radiation = interp_weather.direct_normal_rad;
-                    snapshot.site_diffuse_horizontal_radiation = interp_weather.diffuse_horiz_rad;
-                    snapshot.site_relative_humidity = interp_weather.rel_humidity;
-                    snapshot.site_barometric_pressure = interp_weather.pressure;
-                    snapshot.site_humidity_ratio = interp_weather.to_air_state().w;
-                    snapshot.site_sky_temperature = env.sky_temperature;
-
-                    // AFN species concentrations (#89): zone:species_<name>
-                    if let Some(ref st) = env.species_transport {
-                        for (si, sp_name) in st.names.iter().enumerate() {
-                            let map = snapshot.zone_species.entry(sp_name.clone()).or_default();
-                            for (zi, zone) in env.zones.iter().enumerate() {
-                                map.insert(zone.input.name.clone(), st.concentration(si, zi));
-                            }
-                        }
-                    }
-                    let afn_active = env.airflow_network.is_some();
-
-                    for zone in &env.zones {
-                        let name = zone.input.name.clone();
-                        snapshot.zone_temperature.insert(name.clone(), zone.temp);
-                        if afn_active {
-                            snapshot
-                                .zone_pressure
-                                .insert(name.clone(), zone.afn_pressure);
-                        }
-                        if zone.input.room_air.is_some() {
-                            snapshot
-                                .zone_occupied_temperature
-                                .insert(name.clone(), zone.occupied_air_temp());
-                        }
-                        // Infiltration ACH and interzone inflow (#97)
-                        if zone.input.volume > 0.0 {
-                            let rho = openbse_psychrometrics::rho_air_fn_pb_tdb_w(
-                                101_325.0,
-                                zone.temp,
-                                zone.humidity_ratio,
-                            );
-                            snapshot.zone_ach.insert(
-                                name.clone(),
-                                zone.infiltration_mass_flow * 3600.0 / (rho * zone.input.volume),
-                            );
-                        }
-                        if afn_active {
-                            snapshot
-                                .zone_interzone_inflow
-                                .insert(name.clone(), zone.afn_interzone_mass_flow);
-                        }
-                        snapshot
-                            .zone_humidity_ratio
-                            .insert(name.clone(), zone.humidity_ratio);
-                        snapshot.zone_relative_humidity.insert(
-                            name.clone(),
-                            openbse_psychrometrics::rh_fn_tdb_w_pb(
-                                zone.temp,
-                                zone.humidity_ratio,
-                                interp_weather.pressure,
-                            ) * 100.0,
-                        );
-                        snapshot
-                            .zone_heating_rate
-                            .insert(name.clone(), zone.heating_load);
-                        snapshot
-                            .zone_cooling_rate
-                            .insert(name.clone(), zone.cooling_load);
-                        snapshot
-                            .zone_infiltration_mass_flow
-                            .insert(name.clone(), zone.infiltration_mass_flow);
-                        snapshot
-                            .zone_nat_vent_flow
-                            .insert(name.clone(), zone.nat_vent_flow);
-                        snapshot
-                            .zone_nat_vent_mass_flow
-                            .insert(name.clone(), zone.nat_vent_mass_flow);
-                        snapshot
-                            .zone_nat_vent_active
-                            .insert(name.clone(), if zone.nat_vent_active { 1.0 } else { 0.0 });
-                        snapshot
-                            .zone_internal_gains_convective
-                            .insert(name.clone(), zone.q_internal_conv);
-                        snapshot
-                            .zone_internal_gains_radiative
-                            .insert(name.clone(), zone.q_internal_rad);
-                        snapshot
-                            .zone_supply_air_temperature
-                            .insert(name.clone(), zone.supply_air_temp);
-                        snapshot
-                            .zone_supply_air_mass_flow
-                            .insert(name.clone(), zone.supply_air_mass_flow);
-
-                        // Setpoints the HVAC controlled to this timestep, for unmet hours
-                        // (all zones with a thermostat or ideal loads are tracked).
-                        let setpoints = controlled_setpoints(
-                            &name,
-                            &zone_heating_setpoints,
-                            &zone_cooling_setpoints,
-                            &zone_sp_schedule,
-                            hour,
-                            ctx.timestep.hour_fraction(),
-                            ctx.timestep.day_of_year(),
-                            &|n| {
-                                env.schedule_manager.value_doy(
-                                    n,
-                                    hour,
-                                    env.schedule_day_type(month, day),
-                                    ctx.timestep.day_of_year(),
-                                )
-                            },
-                        );
-                        let is_conditioned = zone.input.conditioned;
-
-                        if let (Some((heat_sp, cool_sp)), true) = (setpoints, is_conditioned) {
-                            snapshot.zone_heating_setpoint.insert(name.clone(), heat_sp);
-                            snapshot.zone_cooling_setpoint.insert(name.clone(), cool_sp);
-
-                            // Unmet hours time-series
-                            let unmet_heat =
-                                if zone.temp < heat_sp - model.simulation.unmet_heating_tolerance {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                            let unmet_cool =
-                                if zone.temp > cool_sp + model.simulation.unmet_cooling_tolerance {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                            snapshot.zone_unmet_heating.insert(name.clone(), unmet_heat);
-                            snapshot.zone_unmet_cooling.insert(name.clone(), unmet_cool);
-                        }
-
-                        // ── Zone gain breakdown ──────────────────────────
-                        let cp_air = openbse_psychrometrics::cp_air_fn_w(zone.humidity_ratio);
-                        let h_fg = openbse_psychrometrics::hg_air_fn_tdb(zone.temp);
-                        let w_outdoor = ctx.outdoor_air.w;
-
-                        snapshot
-                            .zone_gain_people_sensible
-                            .insert(name.clone(), zone.people_heat);
-                        snapshot
-                            .zone_gain_people_latent
-                            .insert(name.clone(), zone.people_latent);
-                        snapshot
-                            .zone_gain_lighting
-                            .insert(name.clone(), zone.lighting_gain_to_zone);
-                        snapshot
-                            .zone_gain_equipment_sensible
-                            .insert(name.clone(), zone.equipment_sensible_gain_to_zone);
-                        snapshot
-                            .zone_gain_equipment_latent
-                            .insert(name.clone(), zone.equipment_latent);
-
-                        // Infiltration gains
-                        let q_infil_sens =
-                            zone.infiltration_mass_flow * cp_air * (t_outdoor - zone.temp);
-                        let q_infil_lat =
-                            zone.infiltration_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
-                        snapshot
-                            .zone_gain_infiltration_sensible
-                            .insert(name.clone(), q_infil_sens);
-                        snapshot
-                            .zone_gain_infiltration_latent
-                            .insert(name.clone(), q_infil_lat);
-
-                        // Mechanical ventilation gains
-                        let q_vent_sens =
-                            zone.ventilation_mass_flow * cp_air * (t_outdoor - zone.temp);
-                        let q_vent_lat =
-                            zone.ventilation_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
-                        snapshot
-                            .zone_gain_ventilation_sensible
-                            .insert(name.clone(), q_vent_sens);
-                        snapshot
-                            .zone_gain_ventilation_latent
-                            .insert(name.clone(), q_vent_lat);
-
-                        // Natural ventilation gains
-                        let q_natvent_sens =
-                            zone.nat_vent_mass_flow * cp_air * (t_outdoor - zone.temp);
-                        let q_natvent_lat =
-                            zone.nat_vent_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
-                        snapshot
-                            .zone_gain_natural_ventilation_sensible
-                            .insert(name.clone(), q_natvent_sens);
-                        snapshot
-                            .zone_gain_natural_ventilation_latent
-                            .insert(name.clone(), q_natvent_lat);
-
-                        // HVAC supply air gains
-                        let q_hvac_sens =
-                            zone.supply_air_mass_flow * cp_air * (zone.supply_air_temp - zone.temp);
-                        let q_hvac_lat = zone.supply_air_mass_flow
-                            * h_fg
-                            * (zone.supply_air_humidity_ratio - zone.humidity_ratio);
-                        snapshot
-                            .zone_gain_hvac_sensible
-                            .insert(name.clone(), q_hvac_sens);
-                        snapshot
-                            .zone_gain_hvac_latent
-                            .insert(name.clone(), q_hvac_lat);
-
-                        // ── Comfort metrics (#102, #103) ─────────────────
-                        let mut sum_at = 0.0_f64;
-                        let mut sum_a = 0.0_f64;
-                        let mut zone_beam_solar = 0.0_f64;
-                        for &si in &zone.surface_indices {
-                            let s = &env.surfaces[si];
-                            sum_at += s.net_area * s.temp_inside;
-                            sum_a += s.net_area;
-                            if s.is_window {
-                                zone_beam_solar += s.transmitted_solar_beam;
-                            }
-                        }
-                        let mrt = if sum_a > 0.0 {
-                            sum_at / sum_a
-                        } else {
-                            zone.temp
-                        };
-
-                        // Solar MRT correction (#103): applies when zone has direct
-                        // beam solar gains, indicating occupants may be in direct sun.
-                        let doy_c = ctx.timestep.day_of_year();
-                        let solar_hour_c = openbse_envelope::solar::local_solar_hour(
-                            ctx.timestep.sun_hour(),
-                            env.time_zone,
-                            env.longitude,
-                            doy_c,
-                        );
-                        let sol_alt_c = openbse_envelope::solar::solar_position(
-                            doy_c,
-                            solar_hour_c,
-                            env.latitude,
-                        )
-                        .altitude;
-                        let comfort_cfg = zone.input.comfort.as_ref().cloned().unwrap_or_default();
-                        let delta_mrt_solar = if zone_beam_solar > 0.0 {
-                            openbse_psychrometrics::comfort::solar_mrt_correction(
-                                snapshot.site_direct_normal_radiation,
-                                sol_alt_c,
-                                mrt,
-                                comfort_cfg.solar_absorptivity,
-                                0.95,
-                            )
-                        } else {
-                            0.0
-                        };
-                        let mrt_effective = mrt + delta_mrt_solar;
-                        let t_op = openbse_psychrometrics::comfort::operative_temperature(
-                            zone.temp,
-                            mrt_effective,
+                        step_delivery = hvac_delivery(
+                            &env.zones,
+                            &prev_supply_conditions,
+                            &vrf_systems,
+                            &radiant_panels,
+                            &hvac_conds,
                         );
 
-                        // PMV / PPD via Fanger model
-                        let rh_zone = openbse_psychrometrics::rh_fn_tdb_w_pb(
-                            zone.temp,
-                            zone.humidity_ratio,
-                            101_325.0,
-                        );
-                        let pmv_val = openbse_psychrometrics::comfort::pmv(
-                            zone.temp,
-                            mrt_effective,
-                            comfort_cfg.air_velocity,
-                            rh_zone,
-                            comfort_cfg.metabolic_rate,
-                            comfort_cfg.clothing,
-                        );
-                        let ppd_val = openbse_psychrometrics::comfort::ppd(pmv_val);
-
-                        // Report long-wave MRT and solar-corrected MRT separately so
-                        // an existing consumer of mean_radiant_temperature keeps its
-                        // long-wave semantics (#109). PMV / operative temperature use
-                        // the effective (solar-corrected) value.
-                        snapshot
-                            .zone_mean_radiant_temperature
-                            .insert(name.clone(), mrt);
-                        snapshot
-                            .zone_effective_mrt
-                            .insert(name.clone(), mrt_effective);
-                        snapshot
-                            .zone_operative_temperature
-                            .insert(name.clone(), t_op);
-                        snapshot.zone_pmv.insert(name.clone(), pmv_val);
-                        snapshot.zone_ppd.insert(name.clone(), ppd_val);
-                        if delta_mrt_solar > 0.0 {
-                            snapshot
-                                .zone_solar_mrt_correction
-                                .insert(name.clone(), delta_mrt_solar);
-                        }
-                    }
-
-                    // Solar gains per zone (sum of transmitted solar through all zone windows)
-                    {
-                        let mut zone_solar_gains: HashMap<String, f64> = HashMap::new();
-                        for surface in &env.surfaces {
-                            if surface.transmitted_solar > 0.0 {
-                                *zone_solar_gains
-                                    .entry(surface.input.zone.clone())
-                                    .or_default() += surface.transmitted_solar;
-                            }
-                        }
-                        for (zn, val) in zone_solar_gains {
-                            snapshot.zone_gain_solar.insert(zn, val);
-                        }
-                    }
-
-                    for surface in &env.surfaces {
-                        let name = surface.input.name.clone();
-                        // A window reports its glass face, as in E+; with a shade
-                        // down, temp_inside is the shade the room sees (#144).
-                        let inside = if surface.is_window {
-                            surface.temp_glass_inside
-                        } else {
-                            surface.temp_inside
-                        };
-                        snapshot
-                            .surface_inside_temperature
-                            .insert(name.clone(), inside);
-                        if surface.shade.is_some() {
-                            let shade_t = if surface.blind_deployed {
-                                surface.temp_inside
-                            } else {
-                                f64::NAN
-                            };
-                            snapshot
-                                .surface_shade_temperature
-                                .insert(name.clone(), shade_t);
-                        }
-                        snapshot
-                            .surface_outside_temperature
-                            .insert(name.clone(), surface.temp_outside);
-                        snapshot
-                            .surface_inside_convection_coefficient
-                            .insert(name.clone(), surface.h_conv_inside);
-                        snapshot
-                            .surface_incident_solar
-                            .insert(name.clone(), surface.incident_solar);
-                        snapshot
-                            .surface_transmitted_solar
-                            .insert(name.clone(), surface.transmitted_solar);
-                        // q_cond_inside from apply_ctf is W/m², multiply by net_area for total [W]
-                        snapshot
-                            .surface_conduction_inside
-                            .insert(name.clone(), surface.q_cond_inside * surface.net_area);
-                        // q_conv_inside is also W/m², multiply by net_area for total [W]
-                        snapshot
-                            .surface_convection_inside
-                            .insert(name.clone(), surface.q_conv_inside * surface.net_area);
-                        // q_rad_inside is W/m², multiply by net_area for total [W]
-                        snapshot
-                            .surface_radiation_inside
-                            .insert(name.clone(), surface.q_rad_inside * surface.net_area);
-                        snapshot
-                            .surface_inside_radiation_coefficient
-                            .insert(name.clone(), surface.h_rad_inside);
-                        // Blind state (#104)
-                        if surface.is_window && surface.blind_configured {
-                            snapshot.window_blind_deployed.insert(
-                                name.clone(),
-                                if surface.blind_deployed { 1.0 } else { 0.0 },
-                            );
-                        }
-                    }
-
-                    for (comp_name, vars) in &result.component_outputs {
-                        if comp_name == "Weather" {
-                            continue;
-                        }
-                        if let Some(&temp) = vars.get("outlet_temp") {
-                            snapshot
-                                .air_loop_outlet_temperature
-                                .insert(comp_name.clone(), temp);
-                        }
-                        if let Some(&flow) = vars.get("mass_flow") {
-                            snapshot.air_loop_mass_flow.insert(comp_name.clone(), flow);
-                        }
-                        if let Some(&w) = vars.get("outlet_w") {
-                            snapshot
-                                .air_loop_outlet_humidity_ratio
-                                .insert(comp_name.clone(), w);
-                        }
-                    }
-
-                    // Populate energy end-use data.
-                    // E+ Zone List Multiplier: equipment is sized for ONE zone,
-                    // simulated once, then all energy is multiplied by zone_multiplier
-                    // for building totals.  Apply zmult to HVAC component energy.
-                    for (comp_name, vars) in &result.component_outputs {
-                        if comp_name == "Weather" {
-                            continue;
-                        }
-                        let zmult = comp_zone_multiplier.get(comp_name).copied().unwrap_or(1.0);
-                        if let Some(&pw) = vars.get("electric_power") {
-                            let pw_m = pw * zmult;
-                            match comp_kind_map.get(comp_name) {
-                                Some(ComponentKind::Pump) => {
-                                    snapshot.pump_electric_power.insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::Humidifier) => {
-                                    snapshot
-                                        .humidification_power
-                                        .insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::HeatRecovery) => {
-                                    snapshot.heat_recovery_power.insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::CoolingTower) => {
-                                    snapshot
-                                        .heat_rejection_power
-                                        .insert(comp_name.clone(), pw_m);
-                                }
-                                _ => {
-                                    snapshot
-                                        .component_electric_power
-                                        .insert(comp_name.clone(), pw_m);
-                                    if let Some(&kind) = comp_kind_map.get(comp_name) {
-                                        snapshot.component_kinds.insert(comp_name.clone(), kind);
-                                    }
-                                    if let Some(&hp) = vars.get("heating_electric_power") {
-                                        snapshot
-                                            .component_heating_electric_power
-                                            .insert(comp_name.clone(), hp * zmult);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(&pw) = vars.get("fuel_power") {
-                            snapshot
-                                .component_fuel_power
-                                .insert(comp_name.clone(), pw * zmult);
-                            if let Some(&kind) = comp_kind_map.get(comp_name) {
-                                snapshot.component_kinds.insert(comp_name.clone(), kind);
-                            }
-                        }
-                    }
-                    // Copy full component_outputs for per-component CSV output
-                    snapshot.component_outputs = result.component_outputs.clone();
-
-                    // Zone internal gains — separate lighting and equipment energy.
-                    // Apply zone_multiplier: gains are simulated once per zone but
-                    // represent zone_multiplier identical zones for energy accounting.
-                    let gains_dow = env.schedule_day_type(month, day);
-                    for zone in &env.zones {
-                        let zmult = zone.input.zone_multiplier as f64;
-                        snapshot
-                            .zone_lighting_power
-                            .insert(zone.input.name.clone(), zone.lighting_power * zmult);
-                        snapshot
-                            .zone_equipment_power
-                            .insert(zone.input.name.clone(), zone.equipment_power.scaled(zmult));
-
-                        // IT equipment: gains with submeter == "datacenter" are IT loads.
-                        // Sum them separately for ASHRAE 90.4 PUE/MLC/ELC accounting.
-                        let it_pw: f64 = zone
-                            .input
-                            .internal_gains
+                        // Step 4: Check convergence — did zone temps change?
+                        let (worst_zone, max_delta) = env_result
+                            .zone_temps
                             .iter()
-                            .filter_map(|gain| {
-                                if let openbse_envelope::InternalGainInput::Equipment {
-                                    power,
-                                    schedule,
-                                    submeter,
-                                    fuel: openbse_envelope::EquipmentFuel::Electricity,
-                                    ..
-                                } = gain
-                                {
-                                    if submeter == "datacenter" {
-                                        let frac = schedule
-                                            .as_ref()
-                                            .map(|s| {
-                                                env.schedule_manager.fraction(s, hour, gains_dow)
-                                            })
-                                            .unwrap_or(1.0);
-                                        return Some(power * frac * zmult);
-                                    }
-                                }
-                                None
+                            .map(|(name, &new_temp)| {
+                                let old_temp =
+                                    current_zone_temps.get(name).copied().unwrap_or(new_temp);
+                                (name, (new_temp - old_temp).abs())
                             })
-                            .sum();
-                        if it_pw > 0.0 {
-                            snapshot
-                                .it_equipment_power
-                                .insert(zone.input.name.clone(), it_pw);
-                        }
-
-                        // ── Data-center implicit aisle physics ────────────
-                        // Now that it_equipment_power is populated for this zone,
-                        // compute T_hot (rack exhaust) and T_return (CRAC/CRAH
-                        // return air) from containment efficiency.
-                        if let Some(ref dc) = zone.input.data_center {
-                            if it_pw > 0.0 {
-                                let cp_air_dc =
-                                    openbse_psychrometrics::cp_air_fn_w(zone.humidity_ratio);
-                                let t_supply = zone.supply_air_temp;
-                                // Hot-aisle rise is driven by the server (IT) airflow,
-                                // not the CRAC/CRAH supply flow (CRAC-1 / #62).
-                                let rho_dc = openbse_psychrometrics::rho_air_fn_pb_tdb_w(
-                                    ctx.outdoor_air.p_b,
-                                    t_supply,
-                                    zone.humidity_ratio,
-                                );
-                                let m_it = dc.it_mass_flow(it_pw, t_supply, rho_dc, cp_air_dc);
-                                let t_hot = t_supply + it_pw / (m_it * cp_air_dc).max(1.0);
-                                // The return the unit receives (@eq-hot-aisle), or
-                                // the room air when it moves none.
-                                let m_unit = zone.supply_air_mass_flow;
-                                let t_return = if m_unit > 1.0e-6 {
-                                    hot_aisle_return(
-                                        zone.temp,
-                                        t_supply,
-                                        it_pw,
-                                        m_it,
-                                        m_unit,
-                                        dc.containment_efficiency,
-                                        cp_air_dc,
-                                    )
-                                    .temp
+                            .fold((None, 0.0_f64), |(wz, wd), (name, d)| {
+                                if d > wd {
+                                    (Some(name), d)
                                 } else {
-                                    zone.temp
-                                };
-                                snapshot
-                                    .component_outputs
-                                    .entry(zone.input.name.clone())
-                                    .or_default()
-                                    .insert("dc_rack_outlet_temp".to_string(), t_hot);
-                                snapshot
-                                    .component_outputs
-                                    .entry(zone.input.name.clone())
-                                    .or_default()
-                                    .insert("dc_return_air_temp".to_string(), t_return);
-                            }
-                        }
-
-                        // Exhaust fan power → component_electric_power
-                        // (comp_kind_map routes it to fan_electric via ComponentKind::Fan)
-                        if zone.exhaust_fan_power > 0.0 {
-                            let ef_name = format!("Exhaust Fan {}", zone.input.name);
-                            snapshot
-                                .component_kinds
-                                .insert(ef_name.clone(), ComponentKind::Fan);
-                            snapshot
-                                .component_electric_power
-                                .insert(ef_name, zone.exhaust_fan_power * zmult);
-                        }
-                    }
-
-                    // ── Electrical distribution losses (UPS + transformers) ─
-                    // ELC losses = sum of rated_it_load × (1/efficiency − 1).
-                    // Scaled by current IT PLR so losses track the actual load.
-                    if let Some(ref elec_dist) = model.electrical_distribution {
-                        let total_it_w: f64 = snapshot.it_equipment_power.values().sum::<f64>();
-                        let mut elec_dist_w = 0.0_f64;
-
-                        // Use the total rated capacity of all UPS units combined to compute
-                        // PLR so that redundant N+1 pairs produce the same losses as a
-                        // single equivalently-sized unit (dividing by individual unit capacity
-                        // overstates PLR when total IT load > one unit's rating).
-                        let total_ups_rated_w: f64 = elec_dist
-                            .ups
-                            .iter()
-                            .map(|u| u.it_load_served_kw * 1000.0)
-                            .sum();
-                        let ups_plr = if total_ups_rated_w > 0.0 {
-                            (total_it_w / total_ups_rated_w).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        for ups in &elec_dist.ups {
-                            let rated_w = ups.it_load_served_kw * 1000.0;
-                            let eff = ups_efficiency(ups, &model.performance_curves, ups_plr);
-                            elec_dist_w += rated_w * ups_plr * (1.0 / eff - 1.0);
-                        }
-
-                        let total_xfmr_rated_w: f64 = elec_dist
-                            .transformers
-                            .iter()
-                            .map(|x| x.it_load_served_kw * 1000.0)
-                            .sum();
-                        let xfmr_plr = if total_xfmr_rated_w > 0.0 {
-                            (total_it_w / total_xfmr_rated_w).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        for xfmr in &elec_dist.transformers {
-                            let rated_w = xfmr.it_load_served_kw * 1000.0;
-                            let eff = xfmr.efficiency.clamp(0.01, 1.0);
-                            elec_dist_w += rated_w * xfmr_plr * (1.0 / eff - 1.0);
-                        }
-                        snapshot.elec_dist_power = elec_dist_w;
-                    }
-
-                    // ── DHW simulation ─────────────────────────────────────
-                    // Simulate domestic hot water systems and add energy to snapshot.
-                    let dhw_dow = env.schedule_day_type(month, day);
-                    dhw_zone_gains.clear();
-                    for (dhw_idx, (dhw_sys, dhw_input)) in
-                        dhw_systems.iter_mut().zip(&model.dhw_systems).enumerate()
-                    {
-                        // Compute mains water temperature.
-                        let dhw_doy = (hour_idx / 24) + 1;
-                        let t_mains = dhw_input.mains_temperature.temperature(
-                            dhw_doy,
-                            weather_data.location.latitude,
-                            mains_dry_bulb_stats,
-                        );
-
-                        // Compute current draw rate from schedule, mixed at the
-                        // fixture with the tank's temperature from the last step.
-                        let total_draw = dhw_input.tank_draw(
-                            dhw_sys.tank_temperature(),
-                            t_mains,
-                            |sched_name| env.schedule_manager.fraction(sched_name, hour, dhw_dow),
-                        );
-
-                        // The tank exchanges heat with its ambient zone's air (WH-3),
-                        // which is also a heat pump's evaporator inlet (WH-2).
-                        let ambient_zone = dhw_input
-                            .water_heater
-                            .ambient_zone
-                            .as_ref()
-                            .and_then(|name| env.zones.iter().find(|z| &z.input.name == name));
-                        if let Some(zone) = ambient_zone {
-                            dhw_sys.ambient_temp = zone.temp;
-                            dhw_sys.ambient_w = zone.humidity_ratio;
-                        }
-
-                        run_dhw_pump(
-                            dhw_pumps[dhw_idx].as_mut(),
-                            dhw_input,
-                            dhw_sys,
-                            total_draw,
-                            &ctx,
-                            &mut snapshot,
-                        );
-                        dhw_sys.simulate(total_draw, t_mains, dt);
-
-                        if let Some(zone) = ambient_zone {
-                            let gains = dhw_zone_gains.entry(zone.input.name.clone()).or_default();
-                            gains.0 += dhw_sys.standby_loss - dhw_sys.evaporator_sensible;
-                            gains.1 -= dhw_sys.evaporator_latent;
-                        }
-
-                        let ep = dhw_sys.electric_power();
-                        let fp = dhw_sys.fuel_power();
-                        if ep > 0.0 {
-                            snapshot.dhw_electric_power.insert(dhw_sys.name.clone(), ep);
-                        }
-                        if fp > 0.0 {
-                            snapshot.dhw_fuel_power.insert(dhw_sys.name.clone(), fp);
-                        }
-                    }
-
-                    // ── Exterior equipment ────────────────────────────────────
-                    for ext in &model.exterior_equipment {
-                        let frac = ext
-                            .schedule
-                            .as_ref()
-                            .map(|s| env.schedule_manager.fraction(s, hour, dhw_dow))
-                            .unwrap_or(1.0);
-                        let power =
-                            exterior_equipment_power(ext, frac, hour_idx, &weather_data.location);
-                        book_exterior_equipment(&mut snapshot, ext, power);
-                    }
-
-                    // ── Radiant panel output reporting ────────────────────
-                    for rp in &radiant_panels {
-                        let out = result.component_outputs.entry(rp.name.clone()).or_default();
-                        let heating_w = if rp.thermal_output_to_zone > 0.0 {
-                            rp.thermal_output_to_zone
-                        } else {
-                            0.0
-                        };
-                        let cooling_w = if rp.thermal_output_to_zone < 0.0 {
-                            -rp.thermal_output_to_zone
-                        } else {
-                            0.0
-                        };
-                        out.insert("radiant_panel_heating_rate".to_string(), heating_w);
-                        out.insert("radiant_panel_cooling_rate".to_string(), cooling_w);
-                        out.insert("radiant_panel_electric_power".to_string(), rp.power);
-                        out.insert("radiant_panel_plr".to_string(), rp.plr);
-                        out.insert("radiant_output".to_string(), rp.radiant_output.abs());
-                        out.insert("convective_output".to_string(), rp.convective_output.abs());
-
-                        // Route electric panel power to component energy end-uses
-                        if rp.power > 0.0 {
-                            let zmult = comp_zone_multiplier.get(&rp.name).copied().unwrap_or(1.0);
-                            snapshot
-                                .component_electric_power
-                                .insert(rp.name.clone(), rp.power * zmult);
-                        }
-                    }
-
-                    // ── Submeter energy routing ───────────────────────────
-                    route_submeter_energy(&mut snapshot, &comp_submeter, &comp_kind_map, &model);
-                    {
-                        let sm = &mut snapshot.submeter_power;
-                        let add = add_submeter_power;
-                        // Zone lighting, equipment (per fuel) and baseboards — per-submeter
-                        for zone in &env.zones {
-                            let zmult = zone.input.zone_multiplier as f64;
-                            let dow = env.schedule_day_type(month, day);
-                            for gain in &zone.input.internal_gains {
-                                let frac = gain
-                                    .schedule()
-                                    .map(|s| env.schedule_manager.fraction(s, hour, dow))
-                                    .unwrap_or(1.0);
-                                if let Some((meter, end_use, pw)) =
-                                    gain.metered_use(frac, ctx.outdoor_air.t_db)
-                                {
-                                    add(sm, meter, &end_use, pw * zmult);
+                                    (wz, wd)
                                 }
+                            });
+                        step_convergence =
+                            Some((false, worst_zone.map(|z| (z.clone(), max_delta))));
+
+                        // Update zone temps for next HVAC iteration.
+                        // AHU-level controls (SAT reset, economizer) use
+                        // converging zone temps.  Terminal control signals
+                        // use FROZEN initial_zone_temps (set before the loop)
+                        // to prevent oscillation.
+                        current_zone_temps = env_result
+                            .zone_temps
+                            .iter()
+                            .map(|(k, &v)| (k.clone(), v))
+                            .collect();
+                        // Update ideal loads from the envelope so the NEXT
+                        // HVAC iteration uses CURRENT conditions instead of
+                        // stale previous-timestep loads.  This prevents the
+                        // system from over/under-delivering during transitions
+                        // (e.g., morning solar gain reducing heating need).
+                        // E+ recomputes loads every iteration — matching that
+                        // approach eliminates the oscillation seen with frozen loads.
+                        //
+                        // The load is from the air's start-of-step history, as
+                        // E+'s predictor computes it (#170, #192). The envelope's
+                        // own ideal loads use this iteration's solved temperature
+                        // as the newest history value, which is right for the next
+                        // timestep but not within the iteration: a zone that ended
+                        // an iteration just past setpoint read no load, so on/off
+                        // units flipped every iteration.
+                        for z in &env.zones {
+                            if z.input.conditioned {
+                                let name = &z.input.name;
+                                let to_heat = zone_heating_setpoints
+                                    .get(name)
+                                    .map_or(z.load_to_heating_setpoint, |&sp| {
+                                        z.ideal_load_line.at(sp)
+                                    });
+                                let cooling = zone_cooling_setpoints
+                                    .get(name)
+                                    .map_or(z.ideal_cooling_load, |&sp| {
+                                        (-z.ideal_load_line.at(sp)).max(0.0)
+                                    });
+                                current_heating_loads.insert(name.clone(), to_heat.max(0.0));
+                                loads_to_heating_sp.insert(name.clone(), to_heat);
+                                let to_cool = zone_cooling_setpoints
+                                    .get(name)
+                                    .map_or(-z.ideal_cooling_load, |&sp| z.ideal_load_line.at(sp));
+                                loads_to_cooling_sp.insert(name.clone(), to_cool);
+                                current_cooling_loads.insert(name.clone(), cooling);
                             }
+                        }
+
+                        // Refresh the mode predictor ONCE, from this first
+                        // envelope solve, so it reflects the current timestep's
+                        // gains and weather (#190), as E+'s calcPredictedSystemLoad
+                        // does. It is then held: temp_no_hvac depends on surface
+                        // temps, which change with zone temp, so updating it
+                        // inside the iteration flips the mode between heating and
+                        // deadband (non-convergence).
+                        let refresh_predictor =
+                            model.simulation.current_timestep_predictor && hvac_iter == 0;
+                        if refresh_predictor {
+                            for z in &env.zones {
+                                predictor_no_hvac_temps
+                                    .insert(z.input.name.clone(), z.temp_no_hvac);
+                            }
+                            vrf_modes = vrf_zone_loads(
+                                &vrf_systems,
+                                &env.zones,
+                                &zone_heating_setpoints,
+                                zone_cooling_setpoints,
+                            )
+                            .into_iter()
+                            .map(|(zone, (mode, _))| (zone, mode))
+                            .collect();
+                        }
+
+                        final_hvac_result = Some(hvac_result);
+                        final_env_result = Some(env_result);
+
+                        // A refreshed predictor may call for a different mode,
+                        // so the first iteration never counts as converged.
+                        if max_delta <= HVAC_CONV_TOL && !refresh_predictor {
+                            step_convergence = Some((true, None));
+                            break;
                         }
                     }
 
-                    if !in_warmup {
-                        for writer in &mut output_writers {
-                            writer.add_snapshot(&snapshot);
-                        }
-                        if let Some(ref mut report) = summary_report {
-                            report.add_snapshot(&snapshot);
-                        }
-                        if let Some(ref mut recorder) = comfort_recorder {
-                            recorder.record_timestep(env, &ctx.timestep);
-                        }
+                    // Corrector (#166): the coils, plant and fuel are booked
+                    // from the last iteration, so the zones must receive that
+                    // iteration's supply, not its blend with the one before.
+                    // As in EnergyPlus (HVACManager: predict, SimHVAC, then
+                    // correct the zone air once with the final supply), the
+                    // zone solve after the iteration uses the undamped supply.
+                    if let Some(conds) = undamped_conds {
+                        final_env_result = Some(env.solve_timestep(&ctx, &interp_weather, &conds));
+                        step_delivery = hvac_delivery(
+                            &env.zones,
+                            &prev_supply_conditions,
+                            &vrf_systems,
+                            &radiant_panels,
+                            &conds,
+                        );
+                    }
 
-                        results.push(result);
+                    (final_env_result.unwrap(), final_hvac_result.unwrap())
+                };
+
+                // Update BDF history ONCE after HVAC convergence.
+                // Must not happen inside the HVAC iteration loop — that
+                // would corrupt the backward-difference extrapolation.
+                env.update_bdf_history();
+                if let Some(tracker) = &mut warmup_tracker {
+                    tracker.record_zones(((warmup_hour - 1) / 24) as usize, &env.zones);
+                    // BDF3 can amplify oscillations in zones with slow surfaces
+                    // (time constants > 5 days); warmup doesn't need its accuracy.
+                    env.cap_bdf_order(1);
+                }
+
+                // ── Run-time checks (#160) ─────────────────────────────
+                // Read the converged state; nothing here changes it. Warmup
+                // repeats aren't part of the run, so only its fatal holds count.
+                if in_warmup {
+                    if let Some(fatal) = env.diagnostics.fatal.take() {
+                        checks.envelope("warmup", env.diagnostics.take());
+                        checks.report(&mut validation);
+                        return Err(stop_on_severe(&mut validation, &err_path, vec![fatal]));
                     }
                 } else {
-                    // ═══════════════════════════════════════════════════════════
-                    // HVAC-ONLY SIMULATION (no envelope)
-                    // ═══════════════════════════════════════════════════════════
-                    let mut signals = ControlSignals::default();
-                    for control in &model.controls {
-                        match control {
-                            openbse_io::input::ControlInput::Setpoint(sp) => {
-                                signals
-                                    .coil_setpoints
-                                    .insert(sp.component.clone(), sp.value);
-                            }
-                            openbse_io::input::ControlInput::PlantLoopSetpoint(pls) => {
-                                signals
-                                    .plant_loop_setpoints
-                                    .insert(pls.loop_name.clone(), pls.supply_temp);
+                    let now = openbse_envelope::diagnostics::StepTime::from_ctx(&ctx);
+                    let dt_h = dt / 3600.0;
+                    for z in &env.zones {
+                        checks.zone_air(&z.input.name, &z.air_balance, dt_h, now);
+                    }
+                    for (zone, sent, received) in &step_delivery {
+                        checks.delivery(zone, *sent, *received, dt_h, now);
+                    }
+                    for (plant_loop, demand, delivered) in &step_plant {
+                        checks.plant_loop(plant_loop, *demand, *delivered, dt_h, now);
+                    }
+                    if let Some((converged, worst)) = &step_convergence {
+                        checks.hvac_iteration(
+                            *converged,
+                            worst.as_ref().map(|(z, d)| (z.as_str(), *d)),
+                            now,
+                        );
+                    }
+                    checks.components(&hvac_result.component_outputs, dt_h, now);
+                    if let Some(flows) = hvac_result.component_outputs.get("__air_loop_mass__") {
+                        for (key, &supplied) in flows {
+                            if let Some(air_loop) = key.strip_suffix("|supplied") {
+                                let passed = flows
+                                    .get(&format!("{air_loop}|passed"))
+                                    .copied()
+                                    .unwrap_or(0.0);
+                                checks.air_loop_mass(air_loop, supplied, passed, now);
                             }
                         }
                     }
+                    checks.states(&hvac_result.component_outputs, now);
+                    if let Some(fatal) = env.diagnostics.fatal.take() {
+                        checks.envelope("run period", env.diagnostics.take());
+                        checks.report(&mut validation);
+                        return Err(stop_on_severe(&mut validation, &err_path, vec![fatal]));
+                    }
+                    let component_failures = graph.fatal_errors();
+                    if !component_failures.is_empty() {
+                        checks.report(&mut validation);
+                        return Err(stop_on_severe(
+                            &mut validation,
+                            &err_path,
+                            component_failures,
+                        ));
+                    }
+                }
 
-                    let (mut result, _) = simulate_hvac(&mut graph, &ctx, &signals);
+                // ── Assemble timestep result ──────────────────────────
+                let mut result = hvac_result;
+
+                result
+                    .component_outputs
+                    .entry("Weather".to_string())
+                    .or_default()
+                    .insert("outdoor_temp".to_string(), t_outdoor);
+
+                for (zone_name, outputs) in env_result.zone_outputs {
+                    result.component_outputs.insert(zone_name, outputs);
+                }
+                for (name, &temp) in &env_result.zone_temps {
                     result
                         .component_outputs
-                        .entry("Weather".to_string())
+                        .entry(name.clone())
                         .or_default()
-                        .insert("outdoor_temp".to_string(), interp_weather.dry_bulb);
+                        .insert("zone_temp".to_string(), temp);
+                }
+                for (name, &load) in &env_result.zone_heating_loads {
+                    result
+                        .component_outputs
+                        .entry(name.clone())
+                        .or_default()
+                        .insert("heating_load".to_string(), load);
+                }
+                for (name, &load) in &env_result.zone_cooling_loads {
+                    result
+                        .component_outputs
+                        .entry(name.clone())
+                        .or_default()
+                        .insert("cooling_load".to_string(), load);
+                }
 
-                    // Build snapshot for HVAC-only
-                    let mut snapshot = OutputSnapshot::new(month, day, hour, sub, dt);
-                    snapshot.site_outdoor_temperature = interp_weather.dry_bulb;
-                    snapshot.site_wind_speed = interp_weather.wind_speed;
-                    snapshot.site_direct_normal_radiation = interp_weather.direct_normal_rad;
-                    snapshot.site_diffuse_horizontal_radiation = interp_weather.diffuse_horiz_rad;
-                    snapshot.site_relative_humidity = interp_weather.rel_humidity;
-                    snapshot.site_barometric_pressure = interp_weather.pressure;
-                    snapshot.site_humidity_ratio = interp_weather.to_air_state().w;
-
-                    for (comp_name, vars) in &result.component_outputs {
-                        if comp_name == "Weather" {
-                            continue;
-                        }
-                        if let Some(&temp) = vars.get("outlet_temp") {
-                            snapshot
-                                .air_loop_outlet_temperature
-                                .insert(comp_name.clone(), temp);
-                        }
-                        if let Some(&flow) = vars.get("mass_flow") {
-                            snapshot.air_loop_mass_flow.insert(comp_name.clone(), flow);
-                        }
-                        if let Some(&w) = vars.get("outlet_w") {
-                            snapshot
-                                .air_loop_outlet_humidity_ratio
-                                .insert(comp_name.clone(), w);
-                        }
-                    }
-
-                    // Copy full component_outputs for per-component CSV output
-                    snapshot.component_outputs = result.component_outputs.clone();
-
-                    // Populate energy end-use data (with zone_multiplier)
-                    for (comp_name, vars) in &result.component_outputs {
-                        if comp_name == "Weather" {
-                            continue;
-                        }
-                        let zmult = comp_zone_multiplier.get(comp_name).copied().unwrap_or(1.0);
-                        if let Some(&pw) = vars.get("electric_power") {
-                            let pw_m = pw * zmult;
-                            match comp_kind_map.get(comp_name) {
-                                Some(ComponentKind::Pump) => {
-                                    snapshot.pump_electric_power.insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::Humidifier) => {
-                                    snapshot
-                                        .humidification_power
-                                        .insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::HeatRecovery) => {
-                                    snapshot.heat_recovery_power.insert(comp_name.clone(), pw_m);
-                                }
-                                Some(ComponentKind::CoolingTower) => {
-                                    snapshot
-                                        .heat_rejection_power
-                                        .insert(comp_name.clone(), pw_m);
-                                }
-                                _ => {
-                                    snapshot
-                                        .component_electric_power
-                                        .insert(comp_name.clone(), pw_m);
-                                    if let Some(&kind) = comp_kind_map.get(comp_name) {
-                                        snapshot.component_kinds.insert(comp_name.clone(), kind);
-                                    }
-                                    if let Some(&hp) = vars.get("heating_electric_power") {
-                                        snapshot
-                                            .component_heating_electric_power
-                                            .insert(comp_name.clone(), hp * zmult);
-                                    }
-                                }
+                // ── Zone-aggregated + per-surface outputs ──────────────
+                {
+                    let mut zone_solar: HashMap<String, f64> = HashMap::new();
+                    let mut zone_cond: HashMap<String, f64> = HashMap::new();
+                    let mut zone_win_cond: HashMap<String, f64> = HashMap::new();
+                    for surface in &env.surfaces {
+                        let zn = &surface.input.zone;
+                        if !zn.is_empty() {
+                            *zone_solar.entry(zn.clone()).or_default() += surface.transmitted_solar;
+                            if surface.is_window {
+                                *zone_win_cond.entry(zn.clone()).or_default() +=
+                                    surface.q_conv_inside * surface.net_area;
+                            } else {
+                                *zone_cond.entry(zn.clone()).or_default() +=
+                                    surface.q_cond_inside * surface.net_area;
                             }
                         }
-                        if let Some(&pw) = vars.get("fuel_power") {
-                            snapshot
-                                .component_fuel_power
-                                .insert(comp_name.clone(), pw * zmult);
-                            if let Some(&kind) = comp_kind_map.get(comp_name) {
-                                snapshot.component_kinds.insert(comp_name.clone(), kind);
-                            }
+
+                        // Per-surface outputs: conduction [W], temps [°C],
+                        // incident solar [W/m²], transmitted solar [W]
+                        let sname = format!("Surf:{}", surface.input.name);
+                        let sout = result.component_outputs.entry(sname).or_default();
+                        sout.insert(
+                            "cond_inside".to_string(),
+                            surface.q_cond_inside * surface.net_area,
+                        );
+                        sout.insert("temp_inside".to_string(), surface.temp_inside);
+                        sout.insert("temp_outside".to_string(), surface.temp_outside);
+                        sout.insert("incident_solar".to_string(), surface.incident_solar);
+                        // Per-surface convection to zone air [W]:
+                        // h_conv × A × (T_surface − T_zone). This is the heat
+                        // that actually enters the zone air balance from this
+                        // surface. For comparison with E+ surface-level outputs.
+                        let zi = env.zone_index.get(&surface.input.zone).copied();
+                        let t_z = zi
+                            .and_then(|i| env.zones.get(i))
+                            .map(|z| z.temp)
+                            .unwrap_or(21.0);
+                        sout.insert(
+                            "conv_to_zone".to_string(),
+                            surface.h_conv_inside * surface.net_area * (surface.temp_inside - t_z),
+                        );
+                        sout.insert("h_conv_inside".to_string(), surface.h_conv_inside);
+                        if surface.is_window {
+                            sout.insert("transmitted_solar".to_string(), surface.transmitted_solar);
+                            sout.insert(
+                                "conv_inside".to_string(),
+                                surface.q_conv_inside * surface.net_area,
+                            );
                         }
                     }
+                    for (zn, val) in &zone_solar {
+                        result
+                            .component_outputs
+                            .entry(zn.clone())
+                            .or_default()
+                            .insert("transmitted_solar".to_string(), *val);
+                    }
+                    for (zn, val) in &zone_cond {
+                        result
+                            .component_outputs
+                            .entry(zn.clone())
+                            .or_default()
+                            .insert("opaque_conduction".to_string(), *val);
+                    }
+                    for (zn, val) in &zone_win_cond {
+                        result
+                            .component_outputs
+                            .entry(zn.clone())
+                            .or_default()
+                            .insert("window_conduction".to_string(), *val);
+                    }
+                }
 
-                    // ── DHW simulation (HVAC-only mode) ────────────────────
-                    // Note: ambient_zone not available in HVAC-only mode (no envelope).
-                    // Water heater uses the default 20°C ambient.
-                    let hvac_only_day_type = if model
-                        .simulation
-                        .holidays
-                        .iter()
-                        .any(|h| (h.month, h.day) == (month, day))
-                    {
-                        8
+                // ── Build output snapshot ─────────────────────────────
+                let mut snapshot = OutputSnapshot::new(month, day, hour, sub, dt);
+
+                snapshot.site_outdoor_temperature = t_outdoor;
+                snapshot.site_wind_speed = interp_weather.wind_speed;
+                snapshot.site_direct_normal_radiation = interp_weather.direct_normal_rad;
+                snapshot.site_diffuse_horizontal_radiation = interp_weather.diffuse_horiz_rad;
+                snapshot.site_relative_humidity = interp_weather.rel_humidity;
+                snapshot.site_barometric_pressure = interp_weather.pressure;
+                snapshot.site_humidity_ratio = interp_weather.to_air_state().w;
+                snapshot.site_sky_temperature = env.sky_temperature;
+
+                // AFN species concentrations (#89): zone:species_<name>
+                if let Some(ref st) = env.species_transport {
+                    for (si, sp_name) in st.names.iter().enumerate() {
+                        let map = snapshot.zone_species.entry(sp_name.clone()).or_default();
+                        for (zi, zone) in env.zones.iter().enumerate() {
+                            map.insert(zone.input.name.clone(), st.concentration(si, zi));
+                        }
+                    }
+                }
+                let afn_active = env.airflow_network.is_some();
+
+                for zone in &env.zones {
+                    let name = zone.input.name.clone();
+                    snapshot.zone_temperature.insert(name.clone(), zone.temp);
+                    if afn_active {
+                        snapshot
+                            .zone_pressure
+                            .insert(name.clone(), zone.afn_pressure);
+                    }
+                    if zone.input.room_air.is_some() {
+                        snapshot
+                            .zone_occupied_temperature
+                            .insert(name.clone(), zone.occupied_air_temp());
+                    }
+                    // Infiltration ACH and interzone inflow (#97)
+                    if zone.input.volume > 0.0 {
+                        let rho = openbse_psychrometrics::rho_air_fn_pb_tdb_w(
+                            101_325.0,
+                            zone.temp,
+                            zone.humidity_ratio,
+                        );
+                        snapshot.zone_ach.insert(
+                            name.clone(),
+                            zone.infiltration_mass_flow * 3600.0 / (rho * zone.input.volume),
+                        );
+                    }
+                    if afn_active {
+                        snapshot
+                            .zone_interzone_inflow
+                            .insert(name.clone(), zone.afn_interzone_mass_flow);
+                    }
+                    snapshot
+                        .zone_humidity_ratio
+                        .insert(name.clone(), zone.humidity_ratio);
+                    snapshot.zone_relative_humidity.insert(
+                        name.clone(),
+                        openbse_psychrometrics::rh_fn_tdb_w_pb(
+                            zone.temp,
+                            zone.humidity_ratio,
+                            interp_weather.pressure,
+                        ) * 100.0,
+                    );
+                    snapshot
+                        .zone_heating_rate
+                        .insert(name.clone(), zone.heating_load);
+                    snapshot
+                        .zone_cooling_rate
+                        .insert(name.clone(), zone.cooling_load);
+                    snapshot
+                        .zone_infiltration_mass_flow
+                        .insert(name.clone(), zone.infiltration_mass_flow);
+                    snapshot
+                        .zone_nat_vent_flow
+                        .insert(name.clone(), zone.nat_vent_flow);
+                    snapshot
+                        .zone_nat_vent_mass_flow
+                        .insert(name.clone(), zone.nat_vent_mass_flow);
+                    snapshot
+                        .zone_nat_vent_active
+                        .insert(name.clone(), if zone.nat_vent_active { 1.0 } else { 0.0 });
+                    snapshot
+                        .zone_internal_gains_convective
+                        .insert(name.clone(), zone.q_internal_conv);
+                    snapshot
+                        .zone_internal_gains_radiative
+                        .insert(name.clone(), zone.q_internal_rad);
+                    snapshot
+                        .zone_supply_air_temperature
+                        .insert(name.clone(), zone.supply_air_temp);
+                    snapshot
+                        .zone_supply_air_mass_flow
+                        .insert(name.clone(), zone.supply_air_mass_flow);
+
+                    // Setpoints the HVAC controlled to this timestep, for unmet hours
+                    // (all zones with a thermostat or ideal loads are tracked).
+                    let setpoints = controlled_setpoints(
+                        &name,
+                        &zone_heating_setpoints,
+                        &zone_cooling_setpoints,
+                        &zone_sp_schedule,
+                        hour,
+                        ctx.timestep.hour_fraction(),
+                        ctx.timestep.day_of_year(),
+                        &|n| {
+                            env.schedule_manager.value_doy(
+                                n,
+                                hour,
+                                env.schedule_day_type(month, day),
+                                ctx.timestep.day_of_year(),
+                            )
+                        },
+                    );
+                    let is_conditioned = zone.input.conditioned;
+
+                    if let (Some((heat_sp, cool_sp)), true) = (setpoints, is_conditioned) {
+                        snapshot.zone_heating_setpoint.insert(name.clone(), heat_sp);
+                        snapshot.zone_cooling_setpoint.insert(name.clone(), cool_sp);
+
+                        // Unmet hours time-series
+                        let unmet_heat =
+                            if zone.temp < heat_sp - model.simulation.unmet_heating_tolerance {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                        let unmet_cool =
+                            if zone.temp > cool_sp + model.simulation.unmet_cooling_tolerance {
+                                1.0
+                            } else {
+                                0.0
+                            };
+                        snapshot.zone_unmet_heating.insert(name.clone(), unmet_heat);
+                        snapshot.zone_unmet_cooling.insert(name.clone(), unmet_cool);
+                    }
+
+                    // ── Zone gain breakdown ──────────────────────────
+                    let cp_air = openbse_psychrometrics::cp_air_fn_w(zone.humidity_ratio);
+                    let h_fg = openbse_psychrometrics::hg_air_fn_tdb(zone.temp);
+                    let w_outdoor = ctx.outdoor_air.w;
+
+                    snapshot
+                        .zone_gain_people_sensible
+                        .insert(name.clone(), zone.people_heat);
+                    snapshot
+                        .zone_gain_people_latent
+                        .insert(name.clone(), zone.people_latent);
+                    snapshot
+                        .zone_gain_lighting
+                        .insert(name.clone(), zone.lighting_gain_to_zone);
+                    snapshot
+                        .zone_gain_equipment_sensible
+                        .insert(name.clone(), zone.equipment_sensible_gain_to_zone);
+                    snapshot
+                        .zone_gain_equipment_latent
+                        .insert(name.clone(), zone.equipment_latent);
+
+                    // Infiltration gains
+                    let q_infil_sens =
+                        zone.infiltration_mass_flow * cp_air * (t_outdoor - zone.temp);
+                    let q_infil_lat =
+                        zone.infiltration_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
+                    snapshot
+                        .zone_gain_infiltration_sensible
+                        .insert(name.clone(), q_infil_sens);
+                    snapshot
+                        .zone_gain_infiltration_latent
+                        .insert(name.clone(), q_infil_lat);
+
+                    // Mechanical ventilation gains
+                    let q_vent_sens = zone.ventilation_mass_flow * cp_air * (t_outdoor - zone.temp);
+                    let q_vent_lat =
+                        zone.ventilation_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
+                    snapshot
+                        .zone_gain_ventilation_sensible
+                        .insert(name.clone(), q_vent_sens);
+                    snapshot
+                        .zone_gain_ventilation_latent
+                        .insert(name.clone(), q_vent_lat);
+
+                    // Natural ventilation gains
+                    let q_natvent_sens = zone.nat_vent_mass_flow * cp_air * (t_outdoor - zone.temp);
+                    let q_natvent_lat =
+                        zone.nat_vent_mass_flow * h_fg * (w_outdoor - zone.humidity_ratio);
+                    snapshot
+                        .zone_gain_natural_ventilation_sensible
+                        .insert(name.clone(), q_natvent_sens);
+                    snapshot
+                        .zone_gain_natural_ventilation_latent
+                        .insert(name.clone(), q_natvent_lat);
+
+                    // HVAC supply air gains
+                    let q_hvac_sens =
+                        zone.supply_air_mass_flow * cp_air * (zone.supply_air_temp - zone.temp);
+                    let q_hvac_lat = zone.supply_air_mass_flow
+                        * h_fg
+                        * (zone.supply_air_humidity_ratio - zone.humidity_ratio);
+                    snapshot
+                        .zone_gain_hvac_sensible
+                        .insert(name.clone(), q_hvac_sens);
+                    snapshot
+                        .zone_gain_hvac_latent
+                        .insert(name.clone(), q_hvac_lat);
+
+                    // ── Comfort metrics (#102, #103) ─────────────────
+                    let mut sum_at = 0.0_f64;
+                    let mut sum_a = 0.0_f64;
+                    let mut zone_beam_solar = 0.0_f64;
+                    for &si in &zone.surface_indices {
+                        let s = &env.surfaces[si];
+                        sum_at += s.net_area * s.temp_inside;
+                        sum_a += s.net_area;
+                        if s.is_window {
+                            zone_beam_solar += s.transmitted_solar_beam;
+                        }
+                    }
+                    let mrt = if sum_a > 0.0 {
+                        sum_at / sum_a
                     } else {
-                        openbse_envelope::day_of_week(
-                            month,
-                            day,
-                            weather_data.start_day_of_week,
-                            weather_data.leap_year,
-                        )
+                        zone.temp
                     };
-                    for (dhw_idx, (dhw_sys, dhw_input)) in
-                        dhw_systems.iter_mut().zip(&model.dhw_systems).enumerate()
-                    {
-                        let t_mains = dhw_input.mains_temperature.temperature(
-                            (hour_idx / 24) + 1,
-                            weather_data.location.latitude,
-                            mains_dry_bulb_stats,
-                        );
-                        let total_draw = dhw_input.tank_draw(
-                            dhw_sys.tank_temperature(),
-                            t_mains,
-                            |sched_name| {
-                                hvac_only_schedules.fraction(sched_name, hour, hvac_only_day_type)
-                            },
-                        );
-                        run_dhw_pump(
-                            dhw_pumps[dhw_idx].as_mut(),
-                            dhw_input,
-                            dhw_sys,
-                            total_draw,
-                            &ctx,
-                            &mut snapshot,
-                        );
-                        dhw_sys.simulate(total_draw, t_mains, dt);
-                        let ep = dhw_sys.electric_power();
-                        let fp = dhw_sys.fuel_power();
-                        if ep > 0.0 {
-                            snapshot.dhw_electric_power.insert(dhw_sys.name.clone(), ep);
+
+                    // Solar MRT correction (#103): applies when zone has direct
+                    // beam solar gains, indicating occupants may be in direct sun.
+                    let doy_c = ctx.timestep.day_of_year();
+                    let solar_hour_c = openbse_envelope::solar::local_solar_hour(
+                        ctx.timestep.sun_hour(),
+                        env.time_zone,
+                        env.longitude,
+                        doy_c,
+                    );
+                    let sol_alt_c =
+                        openbse_envelope::solar::solar_position(doy_c, solar_hour_c, env.latitude)
+                            .altitude;
+                    let comfort_cfg = zone.input.comfort.as_ref().cloned().unwrap_or_default();
+                    let delta_mrt_solar = if zone_beam_solar > 0.0 {
+                        openbse_psychrometrics::comfort::solar_mrt_correction(
+                            snapshot.site_direct_normal_radiation,
+                            sol_alt_c,
+                            mrt,
+                            comfort_cfg.solar_absorptivity,
+                            0.95,
+                        )
+                    } else {
+                        0.0
+                    };
+                    let mrt_effective = mrt + delta_mrt_solar;
+                    let t_op = openbse_psychrometrics::comfort::operative_temperature(
+                        zone.temp,
+                        mrt_effective,
+                    );
+
+                    // PMV / PPD via Fanger model
+                    let rh_zone = openbse_psychrometrics::rh_fn_tdb_w_pb(
+                        zone.temp,
+                        zone.humidity_ratio,
+                        101_325.0,
+                    );
+                    let pmv_val = openbse_psychrometrics::comfort::pmv(
+                        zone.temp,
+                        mrt_effective,
+                        comfort_cfg.air_velocity,
+                        rh_zone,
+                        comfort_cfg.metabolic_rate,
+                        comfort_cfg.clothing,
+                    );
+                    let ppd_val = openbse_psychrometrics::comfort::ppd(pmv_val);
+
+                    // Report long-wave MRT and solar-corrected MRT separately so
+                    // an existing consumer of mean_radiant_temperature keeps its
+                    // long-wave semantics (#109). PMV / operative temperature use
+                    // the effective (solar-corrected) value.
+                    snapshot
+                        .zone_mean_radiant_temperature
+                        .insert(name.clone(), mrt);
+                    snapshot
+                        .zone_effective_mrt
+                        .insert(name.clone(), mrt_effective);
+                    snapshot
+                        .zone_operative_temperature
+                        .insert(name.clone(), t_op);
+                    snapshot.zone_pmv.insert(name.clone(), pmv_val);
+                    snapshot.zone_ppd.insert(name.clone(), ppd_val);
+                    if delta_mrt_solar > 0.0 {
+                        snapshot
+                            .zone_solar_mrt_correction
+                            .insert(name.clone(), delta_mrt_solar);
+                    }
+                }
+
+                // Solar gains per zone (sum of transmitted solar through all zone windows)
+                {
+                    let mut zone_solar_gains: HashMap<String, f64> = HashMap::new();
+                    for surface in &env.surfaces {
+                        if surface.transmitted_solar > 0.0 {
+                            *zone_solar_gains
+                                .entry(surface.input.zone.clone())
+                                .or_default() += surface.transmitted_solar;
                         }
-                        if fp > 0.0 {
-                            snapshot.dhw_fuel_power.insert(dhw_sys.name.clone(), fp);
+                    }
+                    for (zn, val) in zone_solar_gains {
+                        snapshot.zone_gain_solar.insert(zn, val);
+                    }
+                }
+
+                for surface in &env.surfaces {
+                    let name = surface.input.name.clone();
+                    // A window reports its glass face, as in E+; with a shade
+                    // down, temp_inside is the shade the room sees (#144).
+                    let inside = if surface.is_window {
+                        surface.temp_glass_inside
+                    } else {
+                        surface.temp_inside
+                    };
+                    snapshot
+                        .surface_inside_temperature
+                        .insert(name.clone(), inside);
+                    if surface.shade.is_some() {
+                        let shade_t = if surface.blind_deployed {
+                            surface.temp_inside
+                        } else {
+                            f64::NAN
+                        };
+                        snapshot
+                            .surface_shade_temperature
+                            .insert(name.clone(), shade_t);
+                    }
+                    snapshot
+                        .surface_outside_temperature
+                        .insert(name.clone(), surface.temp_outside);
+                    snapshot
+                        .surface_inside_convection_coefficient
+                        .insert(name.clone(), surface.h_conv_inside);
+                    snapshot
+                        .surface_incident_solar
+                        .insert(name.clone(), surface.incident_solar);
+                    snapshot
+                        .surface_transmitted_solar
+                        .insert(name.clone(), surface.transmitted_solar);
+                    // q_cond_inside from apply_ctf is W/m², multiply by net_area for total [W]
+                    snapshot
+                        .surface_conduction_inside
+                        .insert(name.clone(), surface.q_cond_inside * surface.net_area);
+                    // q_conv_inside is also W/m², multiply by net_area for total [W]
+                    snapshot
+                        .surface_convection_inside
+                        .insert(name.clone(), surface.q_conv_inside * surface.net_area);
+                    // q_rad_inside is W/m², multiply by net_area for total [W]
+                    snapshot
+                        .surface_radiation_inside
+                        .insert(name.clone(), surface.q_rad_inside * surface.net_area);
+                    snapshot
+                        .surface_inside_radiation_coefficient
+                        .insert(name.clone(), surface.h_rad_inside);
+                    // Blind state (#104)
+                    if surface.is_window && surface.blind_configured {
+                        snapshot
+                            .window_blind_deployed
+                            .insert(name.clone(), if surface.blind_deployed { 1.0 } else { 0.0 });
+                    }
+                }
+
+                for (comp_name, vars) in &result.component_outputs {
+                    if comp_name == "Weather" {
+                        continue;
+                    }
+                    if let Some(&temp) = vars.get("outlet_temp") {
+                        snapshot
+                            .air_loop_outlet_temperature
+                            .insert(comp_name.clone(), temp);
+                    }
+                    if let Some(&flow) = vars.get("mass_flow") {
+                        snapshot.air_loop_mass_flow.insert(comp_name.clone(), flow);
+                    }
+                    if let Some(&w) = vars.get("outlet_w") {
+                        snapshot
+                            .air_loop_outlet_humidity_ratio
+                            .insert(comp_name.clone(), w);
+                    }
+                }
+
+                // Populate energy end-use data.
+                // E+ Zone List Multiplier: equipment is sized for ONE zone,
+                // simulated once, then all energy is multiplied by zone_multiplier
+                // for building totals.  Apply zmult to HVAC component energy.
+                for (comp_name, vars) in &result.component_outputs {
+                    if comp_name == "Weather" {
+                        continue;
+                    }
+                    let zmult = comp_zone_multiplier.get(comp_name).copied().unwrap_or(1.0);
+                    if let Some(&pw) = vars.get("electric_power") {
+                        let pw_m = pw * zmult;
+                        match comp_kind_map.get(comp_name) {
+                            Some(ComponentKind::Pump) => {
+                                snapshot.pump_electric_power.insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::Humidifier) => {
+                                snapshot
+                                    .humidification_power
+                                    .insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::HeatRecovery) => {
+                                snapshot.heat_recovery_power.insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::CoolingTower) => {
+                                snapshot
+                                    .heat_rejection_power
+                                    .insert(comp_name.clone(), pw_m);
+                            }
+                            _ => {
+                                snapshot
+                                    .component_electric_power
+                                    .insert(comp_name.clone(), pw_m);
+                                if let Some(&kind) = comp_kind_map.get(comp_name) {
+                                    snapshot.component_kinds.insert(comp_name.clone(), kind);
+                                }
+                                if let Some(&hp) = vars.get("heating_electric_power") {
+                                    snapshot
+                                        .component_heating_electric_power
+                                        .insert(comp_name.clone(), hp * zmult);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&pw) = vars.get("fuel_power") {
+                        snapshot
+                            .component_fuel_power
+                            .insert(comp_name.clone(), pw * zmult);
+                        if let Some(&kind) = comp_kind_map.get(comp_name) {
+                            snapshot.component_kinds.insert(comp_name.clone(), kind);
+                        }
+                    }
+                }
+                // Copy full component_outputs for per-component CSV output
+                snapshot.component_outputs = result.component_outputs.clone();
+
+                // Zone internal gains — separate lighting and equipment energy.
+                // Apply zone_multiplier: gains are simulated once per zone but
+                // represent zone_multiplier identical zones for energy accounting.
+                let gains_dow = env.schedule_day_type(month, day);
+                for zone in &env.zones {
+                    let zmult = zone.input.zone_multiplier as f64;
+                    snapshot
+                        .zone_lighting_power
+                        .insert(zone.input.name.clone(), zone.lighting_power * zmult);
+                    snapshot
+                        .zone_equipment_power
+                        .insert(zone.input.name.clone(), zone.equipment_power.scaled(zmult));
+
+                    // IT equipment: gains with submeter == "datacenter" are IT loads.
+                    // Sum them separately for ASHRAE 90.4 PUE/MLC/ELC accounting.
+                    let it_pw: f64 = zone
+                        .input
+                        .internal_gains
+                        .iter()
+                        .filter_map(|gain| {
+                            if let openbse_envelope::InternalGainInput::Equipment {
+                                power,
+                                schedule,
+                                submeter,
+                                fuel: openbse_envelope::EquipmentFuel::Electricity,
+                                ..
+                            } = gain
+                            {
+                                if submeter == "datacenter" {
+                                    let frac = schedule
+                                        .as_ref()
+                                        .map(|s| env.schedule_manager.fraction(s, hour, gains_dow))
+                                        .unwrap_or(1.0);
+                                    return Some(power * frac * zmult);
+                                }
+                            }
+                            None
+                        })
+                        .sum();
+                    if it_pw > 0.0 {
+                        snapshot
+                            .it_equipment_power
+                            .insert(zone.input.name.clone(), it_pw);
+                    }
+
+                    // ── Data-center implicit aisle physics ────────────
+                    // Now that it_equipment_power is populated for this zone,
+                    // compute T_hot (rack exhaust) and T_return (CRAC/CRAH
+                    // return air) from containment efficiency.
+                    if let Some(ref dc) = zone.input.data_center {
+                        if it_pw > 0.0 {
+                            let cp_air_dc =
+                                openbse_psychrometrics::cp_air_fn_w(zone.humidity_ratio);
+                            let t_supply = zone.supply_air_temp;
+                            // Hot-aisle rise is driven by the server (IT) airflow,
+                            // not the CRAC/CRAH supply flow (CRAC-1 / #62).
+                            let rho_dc = openbse_psychrometrics::rho_air_fn_pb_tdb_w(
+                                ctx.outdoor_air.p_b,
+                                t_supply,
+                                zone.humidity_ratio,
+                            );
+                            let m_it = dc.it_mass_flow(it_pw, t_supply, rho_dc, cp_air_dc);
+                            let t_hot = t_supply + it_pw / (m_it * cp_air_dc).max(1.0);
+                            // The return the unit receives (@eq-hot-aisle), or
+                            // the room air when it moves none.
+                            let m_unit = zone.supply_air_mass_flow;
+                            let t_return = if m_unit > 1.0e-6 {
+                                hot_aisle_return(
+                                    zone.temp,
+                                    t_supply,
+                                    it_pw,
+                                    m_it,
+                                    m_unit,
+                                    dc.containment_efficiency,
+                                    cp_air_dc,
+                                )
+                                .temp
+                            } else {
+                                zone.temp
+                            };
+                            snapshot
+                                .component_outputs
+                                .entry(zone.input.name.clone())
+                                .or_default()
+                                .insert("dc_rack_outlet_temp".to_string(), t_hot);
+                            snapshot
+                                .component_outputs
+                                .entry(zone.input.name.clone())
+                                .or_default()
+                                .insert("dc_return_air_temp".to_string(), t_return);
                         }
                     }
 
-                    // ── Exterior equipment (HVAC-only mode) ──────────────────
-                    for ext in &model.exterior_equipment {
-                        let frac = ext.schedule.as_deref().map_or(1.0, |s| {
-                            hvac_only_schedules.fraction(s, hour, hvac_only_day_type)
+                    // Exhaust fan power → component_electric_power
+                    // (comp_kind_map routes it to fan_electric via ComponentKind::Fan)
+                    if zone.exhaust_fan_power > 0.0 {
+                        let ef_name = format!("Exhaust Fan {}", zone.input.name);
+                        snapshot
+                            .component_kinds
+                            .insert(ef_name.clone(), ComponentKind::Fan);
+                        snapshot
+                            .component_electric_power
+                            .insert(ef_name, zone.exhaust_fan_power * zmult);
+                    }
+                }
+
+                // ── Electrical distribution losses (UPS + transformers) ─
+                // ELC losses = sum of rated_it_load × (1/efficiency − 1).
+                // Scaled by current IT PLR so losses track the actual load.
+                if let Some(ref elec_dist) = model.electrical_distribution {
+                    let total_it_w: f64 = snapshot.it_equipment_power.values().sum::<f64>();
+                    let mut elec_dist_w = 0.0_f64;
+
+                    // Use the total rated capacity of all UPS units combined to compute
+                    // PLR so that redundant N+1 pairs produce the same losses as a
+                    // single equivalently-sized unit (dividing by individual unit capacity
+                    // overstates PLR when total IT load > one unit's rating).
+                    let total_ups_rated_w: f64 = elec_dist
+                        .ups
+                        .iter()
+                        .map(|u| u.it_load_served_kw * 1000.0)
+                        .sum();
+                    let ups_plr = if total_ups_rated_w > 0.0 {
+                        (total_it_w / total_ups_rated_w).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    for ups in &elec_dist.ups {
+                        let rated_w = ups.it_load_served_kw * 1000.0;
+                        let eff = ups_efficiency(ups, &model.performance_curves, ups_plr);
+                        elec_dist_w += rated_w * ups_plr * (1.0 / eff - 1.0);
+                    }
+
+                    let total_xfmr_rated_w: f64 = elec_dist
+                        .transformers
+                        .iter()
+                        .map(|x| x.it_load_served_kw * 1000.0)
+                        .sum();
+                    let xfmr_plr = if total_xfmr_rated_w > 0.0 {
+                        (total_it_w / total_xfmr_rated_w).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    for xfmr in &elec_dist.transformers {
+                        let rated_w = xfmr.it_load_served_kw * 1000.0;
+                        let eff = xfmr.efficiency.clamp(0.01, 1.0);
+                        elec_dist_w += rated_w * xfmr_plr * (1.0 / eff - 1.0);
+                    }
+                    snapshot.elec_dist_power = elec_dist_w;
+                }
+
+                // ── DHW simulation ─────────────────────────────────────
+                // Simulate domestic hot water systems and add energy to snapshot.
+                let dhw_dow = env.schedule_day_type(month, day);
+                dhw_zone_gains.clear();
+                for (dhw_idx, (dhw_sys, dhw_input)) in
+                    dhw_systems.iter_mut().zip(&model.dhw_systems).enumerate()
+                {
+                    // Compute mains water temperature.
+                    let dhw_doy = (hour_idx / 24) + 1;
+                    let t_mains = dhw_input.mains_temperature.temperature(
+                        dhw_doy,
+                        weather_data.location.latitude,
+                        mains_dry_bulb_stats,
+                    );
+
+                    // Compute current draw rate from schedule, mixed at the
+                    // fixture with the tank's temperature from the last step.
+                    let total_draw =
+                        dhw_input.tank_draw(dhw_sys.tank_temperature(), t_mains, |sched_name| {
+                            env.schedule_manager.fraction(sched_name, hour, dhw_dow)
                         });
-                        let power =
-                            exterior_equipment_power(ext, frac, hour_idx, &weather_data.location);
-                        book_exterior_equipment(&mut snapshot, ext, power);
+
+                    // The tank exchanges heat with its ambient zone's air (WH-3),
+                    // which is also a heat pump's evaporator inlet (WH-2).
+                    let ambient_zone = dhw_input
+                        .water_heater
+                        .ambient_zone
+                        .as_ref()
+                        .and_then(|name| env.zones.iter().find(|z| &z.input.name == name));
+                    if let Some(zone) = ambient_zone {
+                        dhw_sys.ambient_temp = zone.temp;
+                        dhw_sys.ambient_w = zone.humidity_ratio;
                     }
 
-                    route_submeter_energy(&mut snapshot, &comp_submeter, &comp_kind_map, &model);
+                    run_dhw_pump(
+                        dhw_pumps[dhw_idx].as_mut(),
+                        dhw_input,
+                        dhw_sys,
+                        total_draw,
+                        &ctx,
+                        &mut snapshot,
+                    );
+                    dhw_sys.simulate(total_draw, t_mains, dt);
 
+                    if let Some(zone) = ambient_zone {
+                        let gains = dhw_zone_gains.entry(zone.input.name.clone()).or_default();
+                        gains.0 += dhw_sys.standby_loss - dhw_sys.evaporator_sensible;
+                        gains.1 -= dhw_sys.evaporator_latent;
+                    }
+
+                    let ep = dhw_sys.electric_power();
+                    let fp = dhw_sys.fuel_power();
+                    if ep > 0.0 {
+                        snapshot.dhw_electric_power.insert(dhw_sys.name.clone(), ep);
+                    }
+                    if fp > 0.0 {
+                        snapshot.dhw_fuel_power.insert(dhw_sys.name.clone(), fp);
+                    }
+                }
+
+                // ── Exterior equipment ────────────────────────────────────
+                for ext in &model.exterior_equipment {
+                    let frac = ext
+                        .schedule
+                        .as_ref()
+                        .map(|s| env.schedule_manager.fraction(s, hour, dhw_dow))
+                        .unwrap_or(1.0);
+                    let power =
+                        exterior_equipment_power(ext, frac, hour_idx, &weather_data.location);
+                    book_exterior_equipment(&mut snapshot, ext, power);
+                }
+
+                // ── Radiant panel output reporting ────────────────────
+                for rp in &radiant_panels {
+                    let out = result.component_outputs.entry(rp.name.clone()).or_default();
+                    let heating_w = if rp.thermal_output_to_zone > 0.0 {
+                        rp.thermal_output_to_zone
+                    } else {
+                        0.0
+                    };
+                    let cooling_w = if rp.thermal_output_to_zone < 0.0 {
+                        -rp.thermal_output_to_zone
+                    } else {
+                        0.0
+                    };
+                    out.insert("radiant_panel_heating_rate".to_string(), heating_w);
+                    out.insert("radiant_panel_cooling_rate".to_string(), cooling_w);
+                    out.insert("radiant_panel_electric_power".to_string(), rp.power);
+                    out.insert("radiant_panel_plr".to_string(), rp.plr);
+                    out.insert("radiant_output".to_string(), rp.radiant_output.abs());
+                    out.insert("convective_output".to_string(), rp.convective_output.abs());
+
+                    // Route electric panel power to component energy end-uses
+                    if rp.power > 0.0 {
+                        let zmult = comp_zone_multiplier.get(&rp.name).copied().unwrap_or(1.0);
+                        snapshot
+                            .component_electric_power
+                            .insert(rp.name.clone(), rp.power * zmult);
+                    }
+                }
+
+                // ── Submeter energy routing ───────────────────────────
+                route_submeter_energy(&mut snapshot, &comp_submeter, &comp_kind_map, &model);
+                {
+                    let sm = &mut snapshot.submeter_power;
+                    let add = add_submeter_power;
+                    // Zone lighting, equipment (per fuel) and baseboards — per-submeter
+                    for zone in &env.zones {
+                        let zmult = zone.input.zone_multiplier as f64;
+                        let dow = env.schedule_day_type(month, day);
+                        for gain in &zone.input.internal_gains {
+                            let frac = gain
+                                .schedule()
+                                .map(|s| env.schedule_manager.fraction(s, hour, dow))
+                                .unwrap_or(1.0);
+                            if let Some((meter, end_use, pw)) =
+                                gain.metered_use(frac, ctx.outdoor_air.t_db)
+                            {
+                                add(sm, meter, &end_use, pw * zmult);
+                            }
+                        }
+                    }
+                }
+
+                if !in_warmup {
                     for writer in &mut output_writers {
                         writer.add_snapshot(&snapshot);
                     }
                     if let Some(ref mut report) = summary_report {
                         report.add_snapshot(&snapshot);
                     }
+                    if let Some(ref mut recorder) = comfort_recorder {
+                        recorder.record_timestep(env, &ctx.timestep);
+                    }
 
                     results.push(result);
                 }
-
-                sim_time += dt;
-            }
-        }
-
-        info!("Simulation complete: {} timesteps", results.len());
-
-        // Run-time check findings (#160) join the validation messages in
-        // the `.err` file; severe ones don't cancel a finished run.
-        if let Some(ref mut env) = envelope {
-            checks.envelope("run period", env.diagnostics.take());
-        }
-        let (errors_before, warnings_before) =
-            (validation.error_count(), validation.warning_count());
-        checks.report(&mut validation);
-        let (new_errors, new_warnings) = (
-            validation.error_count() - errors_before,
-            validation.warning_count() - warnings_before,
-        );
-        if new_errors + new_warnings > 0 {
-            warn!(
-                "Run-time checks: {} severe error(s), {} warning(s). See {}",
-                new_errors,
-                new_warnings,
-                err_path.display()
-            );
-        }
-        if let Err(e) = std::fs::write(&err_path, validation.to_err_file_completed()) {
-            warn!("Could not write error file {}: {}", err_path.display(), e);
-        }
-
-        // ── 8. Write output ─────────────────────────────────────────────────────
-
-        // Full timeseries CSV (all component outputs)
-        // In single-run mode: write to the default output path.
-        // In parametric mode: skip the default write here (per-run CSVs written at loop end).
-        if single_run_mode {
-            if !results.is_empty() {
-                write_csv(&results, &output_path).with_context(|| {
-                    format!("Failed to write results to {}", output_path.display())
-                })?;
-
-                let mut cols = std::collections::HashSet::new();
-                for r in &results {
-                    for (comp, vars) in &r.component_outputs {
-                        for var in vars.keys() {
-                            cols.insert(format!("{}:{}", comp, var));
+            } else {
+                // ═══════════════════════════════════════════════════════════
+                // HVAC-ONLY SIMULATION (no envelope)
+                // ═══════════════════════════════════════════════════════════
+                let mut signals = ControlSignals::default();
+                for control in &model.controls {
+                    match control {
+                        openbse_io::input::ControlInput::Setpoint(sp) => {
+                            signals
+                                .coil_setpoints
+                                .insert(sp.component.clone(), sp.value);
+                        }
+                        openbse_io::input::ControlInput::PlantLoopSetpoint(pls) => {
+                            signals
+                                .plant_loop_setpoints
+                                .insert(pls.loop_name.clone(), pls.supply_temp);
                         }
                     }
                 }
-                info!(
-                    "Results written to: {} ({} rows x {} columns)",
-                    output_path.display(),
-                    results.len(),
-                    cols.len()
-                );
-            } else {
-                warn!("No results to write");
+
+                let (mut result, _) = simulate_hvac(&mut graph, &ctx, &signals);
+                result
+                    .component_outputs
+                    .entry("Weather".to_string())
+                    .or_default()
+                    .insert("outdoor_temp".to_string(), interp_weather.dry_bulb);
+
+                // Build snapshot for HVAC-only
+                let mut snapshot = OutputSnapshot::new(month, day, hour, sub, dt);
+                snapshot.site_outdoor_temperature = interp_weather.dry_bulb;
+                snapshot.site_wind_speed = interp_weather.wind_speed;
+                snapshot.site_direct_normal_radiation = interp_weather.direct_normal_rad;
+                snapshot.site_diffuse_horizontal_radiation = interp_weather.diffuse_horiz_rad;
+                snapshot.site_relative_humidity = interp_weather.rel_humidity;
+                snapshot.site_barometric_pressure = interp_weather.pressure;
+                snapshot.site_humidity_ratio = interp_weather.to_air_state().w;
+
+                for (comp_name, vars) in &result.component_outputs {
+                    if comp_name == "Weather" {
+                        continue;
+                    }
+                    if let Some(&temp) = vars.get("outlet_temp") {
+                        snapshot
+                            .air_loop_outlet_temperature
+                            .insert(comp_name.clone(), temp);
+                    }
+                    if let Some(&flow) = vars.get("mass_flow") {
+                        snapshot.air_loop_mass_flow.insert(comp_name.clone(), flow);
+                    }
+                    if let Some(&w) = vars.get("outlet_w") {
+                        snapshot
+                            .air_loop_outlet_humidity_ratio
+                            .insert(comp_name.clone(), w);
+                    }
+                }
+
+                // Copy full component_outputs for per-component CSV output
+                snapshot.component_outputs = result.component_outputs.clone();
+
+                // Populate energy end-use data (with zone_multiplier)
+                for (comp_name, vars) in &result.component_outputs {
+                    if comp_name == "Weather" {
+                        continue;
+                    }
+                    let zmult = comp_zone_multiplier.get(comp_name).copied().unwrap_or(1.0);
+                    if let Some(&pw) = vars.get("electric_power") {
+                        let pw_m = pw * zmult;
+                        match comp_kind_map.get(comp_name) {
+                            Some(ComponentKind::Pump) => {
+                                snapshot.pump_electric_power.insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::Humidifier) => {
+                                snapshot
+                                    .humidification_power
+                                    .insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::HeatRecovery) => {
+                                snapshot.heat_recovery_power.insert(comp_name.clone(), pw_m);
+                            }
+                            Some(ComponentKind::CoolingTower) => {
+                                snapshot
+                                    .heat_rejection_power
+                                    .insert(comp_name.clone(), pw_m);
+                            }
+                            _ => {
+                                snapshot
+                                    .component_electric_power
+                                    .insert(comp_name.clone(), pw_m);
+                                if let Some(&kind) = comp_kind_map.get(comp_name) {
+                                    snapshot.component_kinds.insert(comp_name.clone(), kind);
+                                }
+                                if let Some(&hp) = vars.get("heating_electric_power") {
+                                    snapshot
+                                        .component_heating_electric_power
+                                        .insert(comp_name.clone(), hp * zmult);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&pw) = vars.get("fuel_power") {
+                        snapshot
+                            .component_fuel_power
+                            .insert(comp_name.clone(), pw * zmult);
+                        if let Some(&kind) = comp_kind_map.get(comp_name) {
+                            snapshot.component_kinds.insert(comp_name.clone(), kind);
+                        }
+                    }
+                }
+
+                // ── DHW simulation (HVAC-only mode) ────────────────────
+                // Note: ambient_zone not available in HVAC-only mode (no envelope).
+                // Water heater uses the default 20°C ambient.
+                let hvac_only_day_type = if model
+                    .simulation
+                    .holidays
+                    .iter()
+                    .any(|h| (h.month, h.day) == (month, day))
+                {
+                    8
+                } else {
+                    openbse_envelope::day_of_week(
+                        month,
+                        day,
+                        weather_data.start_day_of_week,
+                        weather_data.leap_year,
+                    )
+                };
+                for (dhw_idx, (dhw_sys, dhw_input)) in
+                    dhw_systems.iter_mut().zip(&model.dhw_systems).enumerate()
+                {
+                    let t_mains = dhw_input.mains_temperature.temperature(
+                        (hour_idx / 24) + 1,
+                        weather_data.location.latitude,
+                        mains_dry_bulb_stats,
+                    );
+                    let total_draw =
+                        dhw_input.tank_draw(dhw_sys.tank_temperature(), t_mains, |sched_name| {
+                            hvac_only_schedules.fraction(sched_name, hour, hvac_only_day_type)
+                        });
+                    run_dhw_pump(
+                        dhw_pumps[dhw_idx].as_mut(),
+                        dhw_input,
+                        dhw_sys,
+                        total_draw,
+                        &ctx,
+                        &mut snapshot,
+                    );
+                    dhw_sys.simulate(total_draw, t_mains, dt);
+                    let ep = dhw_sys.electric_power();
+                    let fp = dhw_sys.fuel_power();
+                    if ep > 0.0 {
+                        snapshot.dhw_electric_power.insert(dhw_sys.name.clone(), ep);
+                    }
+                    if fp > 0.0 {
+                        snapshot.dhw_fuel_power.insert(dhw_sys.name.clone(), fp);
+                    }
+                }
+
+                // ── Exterior equipment (HVAC-only mode) ──────────────────
+                for ext in &model.exterior_equipment {
+                    let frac = ext.schedule.as_deref().map_or(1.0, |s| {
+                        hvac_only_schedules.fraction(s, hour, hvac_only_day_type)
+                    });
+                    let power =
+                        exterior_equipment_power(ext, frac, hour_idx, &weather_data.location);
+                    book_exterior_equipment(&mut snapshot, ext, power);
+                }
+
+                route_submeter_energy(&mut snapshot, &comp_submeter, &comp_kind_map, &model);
+
+                for writer in &mut output_writers {
+                    writer.add_snapshot(&snapshot);
+                }
+                if let Some(ref mut report) = summary_report {
+                    report.add_snapshot(&snapshot);
+                }
+
+                results.push(result);
             }
+
+            sim_time += dt;
         }
+    }
 
-        // Custom output files and summary reports: only in single-run mode.
-        // In parametric mode, per-run CSVs are written at the loop end.
-        if single_run_mode {
-            // Custom output files (user-defined variable selections, prefixed with input stem)
-            for writer in &mut output_writers {
-                writer
-                    .finalize_and_write_prefixed(output_dir, &input_stem)
-                    .with_context(|| "Failed to write custom output".to_string())?;
-            }
-            if !output_writers.is_empty() {
-                info!("Custom output files written: {}", output_writers.len());
-            }
+    info!("Simulation complete: {} timesteps", results.len());
 
-            // Summary report (text, HTML, and CSV formats)
-            if let Some(ref report) = summary_report {
-                let summary_txt = output_dir.join(format!("{}_summary.txt", input_stem));
-                report
-                    .write(&summary_txt)
-                    .with_context(|| "Failed to write summary report (txt)".to_string())?;
-                info!("Summary report written to: {}", summary_txt.display());
+    // Run-time check findings (#160) join the validation messages in
+    // the `.err` file; severe ones don't cancel a finished run.
+    if let Some(ref mut env) = envelope {
+        checks.envelope("run period", env.diagnostics.take());
+    }
+    let (errors_before, warnings_before) = (validation.error_count(), validation.warning_count());
+    checks.report(&mut validation);
+    let (new_errors, new_warnings) = (
+        validation.error_count() - errors_before,
+        validation.warning_count() - warnings_before,
+    );
+    if new_errors + new_warnings > 0 {
+        warn!(
+            "Run-time checks: {} severe error(s), {} warning(s). See {}",
+            new_errors,
+            new_warnings,
+            err_path.display()
+        );
+    }
+    if let Err(e) = std::fs::write(&err_path, validation.to_err_file_completed()) {
+        warn!("Could not write error file {}: {}", err_path.display(), e);
+    }
 
-                let summary_html = output_dir.join(format!("{}_summary.html", input_stem));
-                report
-                    .write_html(&summary_html)
-                    .with_context(|| "Failed to write summary report (html)".to_string())?;
-                info!("Summary report written to: {}", summary_html.display());
+    // ── 8. Write output ─────────────────────────────────────────────────────
 
-                let summary_csv = output_dir.join(format!("{}_summary.csv", input_stem));
-                report
-                    .write_summary_csv(&summary_csv)
-                    .with_context(|| "Failed to write summary report (csv)".to_string())?;
-                info!("Summary report written to: {}", summary_csv.display());
-            }
+    // Full timeseries CSV (all component outputs)
+    // In single-run mode: write to the default output path.
+    // In parametric mode: skip the default write here (per-run CSVs written at loop end).
+    if single_run_mode {
+        if !results.is_empty() {
+            write_csv(&results, ctx.output_path).with_context(|| {
+                format!("Failed to write results to {}", ctx.output_path.display())
+            })?;
 
-            if let (Some(recorder), Some(env)) = (&comfort_recorder, &envelope) {
-                if !recorder.is_empty() {
-                    let path = output_dir.join(format!("{}_comfort.json", input_stem));
-                    recorder
-                        .write(&path, env)
-                        .with_context(|| format!("Failed to write {}", path.display()))?;
-                    info!("Comfort grid written to: {}", path.display());
+            let mut cols = std::collections::HashSet::new();
+            for r in &results {
+                for (comp, vars) in &r.component_outputs {
+                    for var in vars.keys() {
+                        cols.insert(format!("{}:{}", comp, var));
+                    }
                 }
             }
+            info!(
+                "Results written to: {} ({} rows x {} columns)",
+                ctx.output_path.display(),
+                results.len(),
+                cols.len()
+            );
+        } else {
+            warn!("No results to write");
+        }
+    }
+
+    // Custom output files and summary reports: only in single-run mode.
+    // In parametric mode, per-run CSVs are written at the loop end.
+    if single_run_mode {
+        // Custom output files (user-defined variable selections, prefixed with input stem)
+        for writer in &mut output_writers {
+            writer
+                .finalize_and_write_prefixed(output_dir, input_stem)
+                .with_context(|| "Failed to write custom output".to_string())?;
+        }
+        if !output_writers.is_empty() {
+            info!("Custom output files written: {}", output_writers.len());
         }
 
-        // ── Diagnostic: print annual zone heat balance breakdown ──
-        if let Some(ref env) = envelope {
-            eprintln!("\n══════════════ ANNUAL ZONE HEAT BALANCE ══════════════");
-            for zone in &env.zones {
-                if !zone.input.conditioned {
-                    continue;
-                }
-                eprintln!("Zone: {}", zone.input.name);
-                eprintln!(
-                    "  Surface cond loss:  {:>10.1} kWh  (positive = zone losing heat)",
-                    zone.diag_surface_loss_kwh
-                );
-                eprintln!(
-                    "  Infiltration loss:  {:>10.1} kWh  (positive = zone losing heat)",
-                    zone.diag_infil_loss_kwh
-                );
-                eprintln!(
-                    "  Internal gains:     {:>10.1} kWh  (convective only)",
-                    zone.diag_internal_conv_kwh
-                );
-                eprintln!(
-                    "  Solar transmitted:  {:>10.1} kWh  (into zone)",
-                    zone.diag_solar_trans_kwh
-                );
-                eprintln!(
-                    "  Window conduction:  {:>10.1} kWh  (positive = zone losing heat)",
-                    zone.diag_window_cond_kwh
-                );
-                eprintln!(
-                    "  Window convection:  {:>10.1} kWh  (h_conv × A × (T_zone - T_glass))",
-                    zone.diag_window_conv_kwh
-                );
-                eprintln!(
-                    "  Q_conv (all):       {:>10.1} kWh  (radiative+internal convective)",
-                    zone.diag_q_conv_kwh
-                );
-                eprintln!(
-                    "  HVAC delivered:     {:>10.1} kWh  (net: positive = heating)",
-                    zone.diag_hvac_net_kwh
-                );
-                let balance = -zone.diag_surface_loss_kwh - zone.diag_infil_loss_kwh
-                    + zone.diag_q_conv_kwh
-                    + zone.diag_hvac_net_kwh;
-                eprintln!(
-                    "  Balance check:      {:>10.1} kWh  (should be ~0)",
-                    balance
-                );
-            }
-            eprintln!("══════════════════════════════════════════════════════\n");
+        // Summary report (text, HTML, and CSV formats)
+        if let Some(ref report) = summary_report {
+            let summary_txt = output_dir.join(format!("{}_summary.txt", input_stem));
+            report
+                .write(&summary_txt)
+                .with_context(|| "Failed to write summary report (txt)".to_string())?;
+            info!("Summary report written to: {}", summary_txt.display());
+
+            let summary_html = output_dir.join(format!("{}_summary.html", input_stem));
+            report
+                .write_html(&summary_html)
+                .with_context(|| "Failed to write summary report (html)".to_string())?;
+            info!("Summary report written to: {}", summary_html.display());
+
+            let summary_csv = output_dir.join(format!("{}_summary.csv", input_stem));
+            report
+                .write_summary_csv(&summary_csv)
+                .with_context(|| "Failed to write summary report (csv)".to_string())?;
+            info!("Summary report written to: {}", summary_csv.display());
         }
 
-        // ── Parametric result collection ────────────────────────────────────
-        if !single_run_mode {
-            // In parametric mode, also write per-run CSV with the run name embedded
-            let run_csv = output_dir.join(format!("{}_{}_results.csv", input_stem, run_name));
-            if !results.is_empty() {
-                write_csv(&results, &run_csv).with_context(|| {
-                    format!("Failed to write run results to {}", run_csv.display())
-                })?;
-                info!(
-                    "Run '{}' results written to: {}",
-                    run_name,
-                    run_csv.display()
-                );
-            }
-            all_parametric_results.push((run_name.clone(), results));
-        }
-    } // end parametric run loop
-
-    // ── Write parametric summary ─────────────────────────────────────────
-    if !all_parametric_results.is_empty() {
-        let param_dir = output_dir.clone();
-        match write_parametric_results(&all_parametric_results, &param_dir) {
-            Ok(paths) => {
-                info!(
-                    "Parametric results written: {} files in {}",
-                    paths.len(),
-                    param_dir.display()
-                );
-            }
-            Err(e) => {
-                warn!("Failed to write parametric results: {}", e);
+        if let (Some(recorder), Some(env)) = (&comfort_recorder, &envelope) {
+            if !recorder.is_empty() {
+                let path = output_dir.join(format!("{}_comfort.json", input_stem));
+                recorder
+                    .write(&path, env)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+                info!("Comfort grid written to: {}", path.display());
             }
         }
     }
 
-    info!("OpenBSE finished");
-    Ok(())
+    // ── Diagnostic: print annual zone heat balance breakdown ──
+    if let Some(ref env) = envelope {
+        eprintln!("\n══════════════ ANNUAL ZONE HEAT BALANCE ══════════════");
+        for zone in &env.zones {
+            if !zone.input.conditioned {
+                continue;
+            }
+            eprintln!("Zone: {}", zone.input.name);
+            eprintln!(
+                "  Surface cond loss:  {:>10.1} kWh  (positive = zone losing heat)",
+                zone.diag_surface_loss_kwh
+            );
+            eprintln!(
+                "  Infiltration loss:  {:>10.1} kWh  (positive = zone losing heat)",
+                zone.diag_infil_loss_kwh
+            );
+            eprintln!(
+                "  Internal gains:     {:>10.1} kWh  (convective only)",
+                zone.diag_internal_conv_kwh
+            );
+            eprintln!(
+                "  Solar transmitted:  {:>10.1} kWh  (into zone)",
+                zone.diag_solar_trans_kwh
+            );
+            eprintln!(
+                "  Window conduction:  {:>10.1} kWh  (positive = zone losing heat)",
+                zone.diag_window_cond_kwh
+            );
+            eprintln!(
+                "  Window convection:  {:>10.1} kWh  (h_conv × A × (T_zone - T_glass))",
+                zone.diag_window_conv_kwh
+            );
+            eprintln!(
+                "  Q_conv (all):       {:>10.1} kWh  (radiative+internal convective)",
+                zone.diag_q_conv_kwh
+            );
+            eprintln!(
+                "  HVAC delivered:     {:>10.1} kWh  (net: positive = heating)",
+                zone.diag_hvac_net_kwh
+            );
+            let balance = -zone.diag_surface_loss_kwh - zone.diag_infil_loss_kwh
+                + zone.diag_q_conv_kwh
+                + zone.diag_hvac_net_kwh;
+            eprintln!(
+                "  Balance check:      {:>10.1} kWh  (should be ~0)",
+                balance
+            );
+        }
+        eprintln!("══════════════════════════════════════════════════════\n");
+    }
+
+    Ok(RunOutput {
+        results,
+        summary: summary_report,
+    })
 }
 
 // ─── Multi-Loop Control Dispatcher ──────────────────────────────────────────

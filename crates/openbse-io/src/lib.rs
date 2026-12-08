@@ -6,5 +6,6 @@ pub mod plant;
 pub mod sizing;
 pub mod standards;
 pub mod system_sizing;
+pub mod uncertainty;
 
 pub use input::{validate_model, DiagMessage, DiagSeverity, ValidationResult};

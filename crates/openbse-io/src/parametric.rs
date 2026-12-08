@@ -1,10 +1,13 @@
 //! Parametric run support — apply scalar overrides and expand sweep definitions.
+//!
+//! An override key is `"Component.field"`. The component is the object whose
+//! `name:` is `Component`, wherever it sits in the model (or a top-level
+//! section such as `simulation`), and `field` is any numeric key of it. The
+//! override edits the model's YAML tree before it is deserialized, so every
+//! numeric field can be overridden, and a misspelt field fails the same
+//! unknown-key check as a misspelt key in the file.
 
-use crate::input::{
-    BoilerInput, ChillerInput, CoolingCoilInput, CoolingTowerInput, DuctInput, EquipmentInput,
-    ExteriorEquipmentInput, FanInput, GshpInput, HeatExchangerInput, HeatRecoveryInput,
-    HeatingCoilInput, HumidifierInput, ModelInput, PlantEquipmentInput, PumpInput, VavBoxInput,
-};
+use serde_yaml::Value;
 use std::collections::HashMap;
 
 /// Errors from parametric override application.
@@ -12,38 +15,53 @@ use std::collections::HashMap;
 pub enum ParametricError {
     #[error("Component not found: '{0}'")]
     ComponentNotFound(String),
-    #[error("Field not found: '{field}' on component '{component}'")]
-    FieldNotFound { component: String, field: String },
+    #[error("Field '{field}' on component '{component}' is not a number")]
+    FieldNotNumeric { component: String, field: String },
+    #[error(
+        "Component name '{component}' is used by more than one object ({}); \
+         rename one so the override is unambiguous",
+        matches.join(", ")
+    )]
+    AmbiguousComponent {
+        component: String,
+        matches: Vec<String>,
+    },
     #[error("Invalid override key (expected 'ComponentName.field_name'): '{0}'")]
     InvalidKey(String),
     #[error("Sweep error: {0}")]
     SweepError(String),
 }
 
-/// Apply scalar overrides to a parsed model.
-///
-/// Each override key has the format `"ComponentName.field_name"` where:
-/// - `ComponentName` matches the `name` field of any named component
-/// - `field_name` matches a numeric field on that component
-///
-/// Returns an error if a component name or field name is not found.
+/// Sections whose `name:` entries are run settings, not model objects.
+const SETTINGS_SECTIONS: [&str; 2] = ["parametrics", "uncertainty"];
+
+/// Field names the old hand-written setters accepted that are not the
+/// model's own keys.
+const LEGACY_FIELD_ALIASES: [(&str, &str); 2] = [
+    ("power_per_area", "watts_per_area"),
+    ("setpoint_temperature", "setpoint"),
+];
+
+/// Apply scalar overrides to a model's YAML tree (see the module docs for the
+/// key format). Build the run's model from the tree with
+/// [`crate::input::parse_model_value`], which rejects a misspelt field.
 pub fn apply_overrides(
-    model: &mut ModelInput,
+    root: &mut Value,
     overrides: &HashMap<String, f64>,
 ) -> Result<(), ParametricError> {
-    for (key, value) in overrides {
+    let mut keys: Vec<&String> = overrides.keys().collect();
+    keys.sort();
+    for key in keys {
         let (comp_name, field_name) = parse_override_key(key)?;
-        if !apply_single_override(model, comp_name, field_name, *value) {
-            return Err(ParametricError::ComponentNotFound(comp_name.to_string()));
-        }
+        let target = find_component(root, comp_name, field_name)?;
+        set_field(target, comp_name, field_name, overrides[key])?;
     }
     Ok(())
 }
 
 /// Parse "ComponentName.field_name" into (component, field).
 fn parse_override_key(key: &str) -> Result<(&str, &str), ParametricError> {
-    // Find the last '.' to split — component names may contain dots in theory,
-    // but field names never do.
+    // Split at the last '.': component names may contain dots, field names never do.
     let dot_pos = key
         .rfind('.')
         .ok_or_else(|| ParametricError::InvalidKey(key.to_string()))?;
@@ -55,580 +73,148 @@ fn parse_override_key(key: &str) -> Result<(&str, &str), ParametricError> {
     Ok((comp, field))
 }
 
-/// Try to apply an override to a single component.  Returns true if the
-/// component was found (and the field was set), false if not found.
-/// Returns Err only on field-not-found (component exists but field doesn't).
-fn apply_single_override(
-    model: &mut ModelInput,
-    comp_name: &str,
-    field_name: &str,
-    value: f64,
-) -> bool {
-    // ── Zones ────────────────────────────────────────────────────────────
-    for zone in &mut model.zones {
-        if zone.name == comp_name {
-            set_zone_field(zone, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Thermostats ──────────────────────────────────────────────────────
-    for tstat in &mut model.thermostats {
-        if tstat.name == comp_name {
-            set_thermostat_field(tstat, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Materials ────────────────────────────────────────────────────────
-    for mat in &mut model.materials {
-        if mat.name == comp_name {
-            set_material_field(mat, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Window constructions ─────────────────────────────────────────────
-    for wc in &mut model.window_constructions {
-        if wc.name == comp_name {
-            set_window_construction_field(wc, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Simple constructions ─────────────────────────────────────────────
-    for sc in &mut model.simple_constructions {
-        if sc.name == comp_name {
-            set_simple_construction_field(sc, field_name, value);
-            return true;
-        }
-    }
-
-    // ── People ───────────────────────────────────────────────────────────
-    for p in &mut model.people {
-        if p.name == comp_name {
-            set_people_field(p, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Lights ───────────────────────────────────────────────────────────
-    for l in &mut model.lights {
-        if l.name == comp_name {
-            set_lights_field(l, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Equipment gains ──────────────────────────────────────────────────
-    for eg in &mut model.equipment {
-        if eg.name == comp_name {
-            set_equipment_gain_field(eg, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Infiltration ─────────────────────────────────────────────────────
-    for inf in &mut model.infiltration {
-        if inf.name == comp_name {
-            set_infiltration_field(inf, field_name, value);
-            return true;
-        }
-    }
-
-    // ── Air loop equipment ───────────────────────────────────────────────
-    for al in &mut model.air_loops {
-        for eq in &mut al.equipment {
-            match eq {
-                EquipmentInput::Fan(f) if f.name == comp_name => {
-                    set_fan_field(f, field_name, value);
-                    return true;
-                }
-                EquipmentInput::HeatingCoil(c) if c.name == comp_name => {
-                    set_heating_coil_field(c, field_name, value);
-                    return true;
-                }
-                EquipmentInput::CoolingCoil(c) if c.name == comp_name => {
-                    set_cooling_coil_field(c, field_name, value);
-                    return true;
-                }
-                EquipmentInput::HeatRecovery(hr) if hr.name == comp_name => {
-                    set_heat_recovery_field(hr, field_name, value);
-                    return true;
-                }
-                EquipmentInput::Humidifier(h) if h.name == comp_name => {
-                    set_humidifier_field(h, field_name, value);
-                    return true;
-                }
-                EquipmentInput::Duct(d) if d.name == comp_name => {
-                    set_duct_field(d, field_name, value);
-                    return true;
-                }
-                EquipmentInput::Gshp(g) if g.name == comp_name => {
-                    set_gshp_field(g, field_name, value);
-                    return true;
-                }
-                _ => {}
+/// The mapping the override targets: the one object named `comp`, or the
+/// top-level section `comp` when no object has that name.
+///
+/// When several objects share the name, the one that already has `field` is
+/// chosen; if that doesn't settle it, the override is ambiguous.
+fn find_component<'a>(
+    root: &'a mut Value,
+    comp: &str,
+    field: &str,
+) -> Result<&'a mut serde_yaml::Mapping, ParametricError> {
+    let mut found: Vec<(String, bool)> = Vec::new();
+    collect_named(root, comp, field, &mut String::new(), &mut found);
+    let chosen = match found.len() {
+        0 => None,
+        1 => Some(found[0].0.clone()),
+        _ => {
+            let with_field: Vec<&(String, bool)> = found.iter().filter(|(_, has)| *has).collect();
+            if with_field.len() == 1 {
+                Some(with_field[0].0.clone())
+            } else {
+                return Err(ParametricError::AmbiguousComponent {
+                    component: comp.to_string(),
+                    matches: found.into_iter().map(|(p, _)| p).collect(),
+                });
             }
         }
-        // Terminal boxes (VAV/PFP/DualDuct)
-        for zc in &mut al.zone_terminals {
-            if let Some(ref mut terminal) = zc.terminal {
-                match terminal {
-                    crate::input::TerminalInput::VavBox(vb) if vb.name == comp_name => {
-                        set_vav_box_field(vb, field_name, value);
-                        return true;
-                    }
-                    crate::input::TerminalInput::PfpBox(pb) if pb.name == comp_name => {
-                        set_pfp_box_field(pb, field_name, value);
-                        return true;
-                    }
-                    crate::input::TerminalInput::DualDuctBox(b) if b.name == comp_name => {
-                        match field_name {
-                            "design_flow" => {
-                                b.design_flow = openbse_core::types::AutosizeValue::Value(value)
-                            }
-                            _ => {
-                                log::warn!(
-                                    "Unknown field '{}' on dual duct box '{}' — skipping",
-                                    field_name,
-                                    b.name
-                                );
-                            }
-                        }
-                        return true;
-                    }
-                    _ => {}
+    };
+    let node = match chosen {
+        Some(path) => node_at(root, &path),
+        None => root
+            .as_mapping_mut()
+            .and_then(|m| m.get_mut(comp))
+            .filter(|v| v.is_mapping()),
+    };
+    node.and_then(|v| untag_mut(v).as_mapping_mut())
+        .ok_or_else(|| ParametricError::ComponentNotFound(comp.to_string()))
+}
+
+fn untag_mut(mut v: &mut Value) -> &mut Value {
+    while let Value::Tagged(t) = v {
+        v = &mut t.value;
+    }
+    v
+}
+
+fn untag(mut v: &Value) -> &Value {
+    while let Value::Tagged(t) = v {
+        v = &t.value;
+    }
+    v
+}
+
+/// Record the path (`/`-separated keys and indices) of every mapping named `comp`.
+fn collect_named(
+    node: &Value,
+    comp: &str,
+    field: &str,
+    path: &mut String,
+    out: &mut Vec<(String, bool)>,
+) {
+    match untag(node) {
+        Value::Mapping(map) => {
+            if map.get("name").and_then(Value::as_str) == Some(comp) {
+                let has = map.contains_key(field)
+                    || LEGACY_FIELD_ALIASES
+                        .iter()
+                        .any(|(a, t)| *a == field && map.contains_key(*t));
+                out.push((path.clone(), has));
+            }
+            for (k, v) in map {
+                let Some(key) = k.as_str() else { continue };
+                if path.is_empty() && SETTINGS_SECTIONS.contains(&key) {
+                    continue;
                 }
+                let len = path.len();
+                path.push('/');
+                path.push_str(key);
+                collect_named(v, comp, field, path, out);
+                path.truncate(len);
             }
         }
-    }
-
-    // ── Plant loop equipment ─────────────────────────────────────────────
-    for pl in &mut model.plant_loops {
-        for eq in &mut pl.supply_equipment {
-            match eq {
-                PlantEquipmentInput::Boiler(b) if b.name == comp_name => {
-                    set_boiler_field(b, field_name, value);
-                    return true;
-                }
-                PlantEquipmentInput::Chiller(c) if c.name == comp_name => {
-                    set_chiller_field(c, field_name, value);
-                    return true;
-                }
-                PlantEquipmentInput::Pump(p) if p.name == comp_name => {
-                    set_pump_field(p, field_name, value);
-                    return true;
-                }
-                PlantEquipmentInput::CoolingTower(ct) if ct.name == comp_name => {
-                    set_cooling_tower_field(ct, field_name, value);
-                    return true;
-                }
-                PlantEquipmentInput::HeatExchanger(hx) if hx.name == comp_name => {
-                    set_heat_exchanger_field(hx, field_name, value);
-                    return true;
-                }
-                _ => {}
+        Value::Sequence(items) => {
+            for (i, v) in items.iter().enumerate() {
+                let len = path.len();
+                path.push_str(&format!("/[{i}]"));
+                collect_named(v, comp, field, path, out);
+                path.truncate(len);
             }
         }
-    }
-
-    // ── DHW systems ──────────────────────────────────────────────────────
-    for dhw in &mut model.dhw_systems {
-        if dhw.water_heater.name == comp_name {
-            set_water_heater_field(&mut dhw.water_heater, field_name, value);
-            return true;
-        }
-        if let Some(ref mut pump) = dhw.pump {
-            if pump.name == comp_name {
-                set_pump_field(pump, field_name, value);
-                return true;
-            }
-        }
-    }
-
-    // ── Exterior equipment ───────────────────────────────────────────────
-    for ext in &mut model.exterior_equipment {
-        if ext.name == comp_name {
-            set_exterior_equipment_field(ext, field_name, value);
-            return true;
-        }
-    }
-
-    false
-}
-
-// ─── Per-component field setters ─────────────────────────────────────────────
-//
-// Each setter applies a value to a named field.  Unknown fields log a warning
-// but don't fail — this keeps the system usable as new fields are added.
-
-fn set_zone_field(zone: &mut openbse_envelope::ZoneInput, field: &str, value: f64) {
-    match field {
-        "volume" => zone.volume = value,
-        "floor_area" => zone.floor_area = value,
-        _ => log::warn!(
-            "Unknown field '{}' on zone '{}' — skipping",
-            field,
-            zone.name
-        ),
+        _ => {}
     }
 }
 
-fn set_thermostat_field(t: &mut openbse_envelope::ThermostatInput, field: &str, value: f64) {
-    match field {
-        "heating_setpoint" => t.heating_setpoint = value,
-        "cooling_setpoint" => t.cooling_setpoint = value,
-        "unoccupied_heating_setpoint" => t.unoccupied_heating_setpoint = value,
-        "unoccupied_cooling_setpoint" => t.unoccupied_cooling_setpoint = value,
-        _ => log::warn!(
-            "Unknown field '{}' on thermostat '{}' — skipping",
-            field,
-            t.name
-        ),
+fn node_at<'a>(root: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+    let mut node = root;
+    for seg in path.split('/').filter(|s| !s.is_empty()) {
+        let cur = untag_mut(node);
+        node = match seg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(i) => cur.as_sequence_mut()?.get_mut(i.parse::<usize>().ok()?)?,
+            None => cur.as_mapping_mut()?.get_mut(seg)?,
+        };
     }
+    Some(node)
 }
 
-fn set_material_field(m: &mut openbse_envelope::Material, field: &str, value: f64) {
-    match field {
-        "conductivity" => m.conductivity = value,
-        "density" => m.density = value,
-        "specific_heat" => m.specific_heat = value,
-        "solar_absorptance" => m.solar_absorptance = value,
-        "thermal_absorptance" => m.thermal_absorptance = value,
-        "visible_absorptance" => m.visible_absorptance = value,
-        _ => log::warn!(
-            "Unknown field '{}' on material '{}' — skipping",
-            field,
-            m.name
-        ),
-    }
-}
-
-fn set_window_construction_field(
-    wc: &mut openbse_envelope::WindowConstruction,
+/// Set `field` on the component's mapping. A field the YAML doesn't write yet
+/// is added; deserialization then rejects it if the component has no such field.
+fn set_field(
+    map: &mut serde_yaml::Mapping,
+    comp: &str,
     field: &str,
     value: f64,
-) {
-    match field {
-        "u_factor" => wc.u_factor = Some(value),
-        "shgc" => wc.shgc = Some(value),
-        _ => log::warn!(
-            "Unknown field '{}' on window construction '{}' — skipping",
-            field,
-            wc.name
-        ),
-    }
-}
-
-fn set_simple_construction_field(
-    sc: &mut openbse_envelope::SimpleConstruction,
-    field: &str,
-    value: f64,
-) {
-    match field {
-        "u_factor" => sc.u_factor = value,
-        "thermal_capacity" => sc.thermal_capacity = value,
-        "solar_absorptance" => sc.solar_absorptance = value,
-        "thermal_absorptance" => sc.thermal_absorptance = value,
-        _ => log::warn!(
-            "Unknown field '{}' on simple construction '{}' — skipping",
-            field,
-            sc.name
-        ),
-    }
-}
-
-fn set_people_field(p: &mut openbse_envelope::PeopleInput, field: &str, value: f64) {
-    match field {
-        "count" => p.count = value,
-        "people_per_area" => p.people_per_area = Some(value),
-        "area_per_person" => p.area_per_person = Some(value),
-        "activity_level" => p.activity_level = value,
-        "sensible_fraction" => p.sensible_fraction = Some(value),
-        "radiant_fraction" => p.radiant_fraction = value,
-        _ => log::warn!(
-            "Unknown field '{}' on people '{}' — skipping",
-            field,
-            p.name
-        ),
-    }
-}
-
-fn set_lights_field(l: &mut openbse_envelope::LightsInput, field: &str, value: f64) {
-    match field {
-        "power" => l.power = value,
-        "watts_per_area" | "power_per_area" => l.watts_per_area = Some(value),
-        "radiant_fraction" => l.radiant_fraction = value,
-        "return_air_fraction" => l.return_air_fraction = value,
-        _ => log::warn!(
-            "Unknown field '{}' on lights '{}' — skipping",
-            field,
-            l.name
-        ),
-    }
-}
-
-fn set_equipment_gain_field(
-    eg: &mut openbse_envelope::EquipmentGainInput,
-    field: &str,
-    value: f64,
-) {
-    match field {
-        "power" => eg.power = value,
-        "watts_per_area" | "power_per_area" => eg.watts_per_area = Some(value),
-        "radiant_fraction" => eg.radiant_fraction = value,
-        "lost_fraction" => eg.lost_fraction = value,
-        "latent_fraction" => eg.latent_fraction = value,
-        _ => log::warn!(
-            "Unknown field '{}' on equipment gain '{}' — skipping",
-            field,
-            eg.name
-        ),
-    }
-}
-
-fn set_infiltration_field(
-    inf: &mut openbse_envelope::InfiltrationTopLevel,
-    field: &str,
-    value: f64,
-) {
-    match field {
-        "design_flow_rate" => inf.design_flow_rate = value,
-        "air_changes_per_hour" => inf.air_changes_per_hour = value,
-        _ => log::warn!(
-            "Unknown field '{}' on infiltration '{}' — skipping",
-            field,
-            inf.name
-        ),
-    }
-}
-
-fn set_fan_field(f: &mut FanInput, field: &str, value: f64) {
-    match field {
-        "pressure_rise" => f.pressure_rise = value,
-        "motor_efficiency" => f.motor_efficiency = value,
-        "impeller_efficiency" => f.impeller_efficiency = value,
-        "motor_in_airstream_fraction" => f.motor_in_airstream_fraction = value,
-        "design_flow_rate" => f.design_flow_rate = openbse_core::types::AutosizeValue::Value(value),
-        _ => log::warn!("Unknown field '{}' on fan '{}' — skipping", field, f.name),
-    }
-}
-
-fn set_heating_coil_field(c: &mut HeatingCoilInput, field: &str, value: f64) {
-    match field {
-        "capacity" => c.capacity = openbse_core::types::AutosizeValue::Value(value),
-        "setpoint" => c.setpoint = value,
-        "efficiency" => c.efficiency = value,
-        "cop" => c.cop = value,
-        "rated_airflow" => c.rated_airflow = value,
-        "supplemental_capacity" => c.supplemental_capacity = value,
-        _ => log::warn!(
-            "Unknown field '{}' on heating coil '{}' — skipping",
-            field,
-            c.name
-        ),
-    }
-}
-
-fn set_cooling_coil_field(c: &mut CoolingCoilInput, field: &str, value: f64) {
-    match field {
-        "capacity" => c.capacity = openbse_core::types::AutosizeValue::Value(value),
-        "cop" => c.cop = value,
-        "shr" => c.shr = value,
-        "setpoint" => c.setpoint = value,
-        "rated_airflow" => c.rated_airflow = openbse_core::types::AutosizeValue::Value(value),
-        "design_water_flow_rate" => c.design_water_flow_rate = value,
-        _ => log::warn!(
-            "Unknown field '{}' on cooling coil '{}' — skipping",
-            field,
-            c.name
-        ),
-    }
-}
-
-fn set_heat_recovery_field(hr: &mut HeatRecoveryInput, field: &str, value: f64) {
-    match field {
-        "sensible_effectiveness" => hr.sensible_effectiveness = value,
-        "latent_effectiveness" => hr.latent_effectiveness = value,
-        "parasitic_power" => hr.parasitic_power = value,
-        _ => log::warn!(
-            "Unknown field '{}' on heat recovery '{}' — skipping",
-            field,
-            hr.name
-        ),
-    }
-}
-
-fn set_humidifier_field(h: &mut HumidifierInput, field: &str, value: f64) {
-    match field {
-        "rated_power" => h.rated_power = value,
-        "min_rh_setpoint" => h.min_rh_setpoint = value,
-        "zone_cooling_setpoint" => h.zone_cooling_setpoint = value,
-        _ => log::warn!(
-            "Unknown field '{}' on humidifier '{}' — skipping",
-            field,
-            h.name
-        ),
-    }
-}
-
-fn set_duct_field(d: &mut DuctInput, field: &str, value: f64) {
-    match field {
-        "length" => d.length = value,
-        "diameter" => d.diameter = value,
-        "u_value" => d.u_value = value,
-        "leakage_fraction" => d.leakage_fraction = value,
-        _ => log::warn!("Unknown field '{}' on duct '{}' — skipping", field, d.name),
-    }
-}
-
-fn set_gshp_field(g: &mut GshpInput, field: &str, value: f64) {
-    match field {
-        "cop_cooling" => g.cop_cooling = value,
-        "cop_heating" => g.cop_heating = value,
-        "rated_cooling_capacity" => {
-            g.rated_cooling_capacity = openbse_core::types::AutosizeValue::Value(value)
+) -> Result<(), ParametricError> {
+    let key = if map.contains_key(field) {
+        field
+    } else {
+        LEGACY_FIELD_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == field)
+            .map(|(_, target)| *target)
+            .unwrap_or(field)
+    };
+    if let Some(existing) = map.get(key) {
+        // A number, or a word such as `autosize` that a number may replace.
+        if matches!(
+            untag(existing),
+            Value::Mapping(_) | Value::Sequence(_) | Value::Bool(_)
+        ) {
+            return Err(ParametricError::FieldNotNumeric {
+                component: comp.to_string(),
+                field: field.to_string(),
+            });
         }
-        "rated_heating_capacity" => {
-            g.rated_heating_capacity = openbse_core::types::AutosizeValue::Value(value)
-        }
-        "loop_depth" => g.loop_depth = value,
-        "outlet_temp_setpoint" => g.outlet_temp_setpoint = value,
-        _ => log::warn!("Unknown field '{}' on GSHP '{}' — skipping", field, g.name),
     }
-}
-
-fn set_vav_box_field(vb: &mut VavBoxInput, field: &str, value: f64) {
-    match field {
-        "min_flow_fraction" => vb.min_flow_fraction = value,
-        "max_air_flow" => vb.max_air_flow = openbse_core::types::AutosizeValue::Value(value),
-        "reheat_capacity" => vb.reheat_capacity = openbse_core::types::AutosizeValue::Value(value),
-        "max_reheat_temp" => vb.max_reheat_temp = Some(value),
-        _ => log::warn!(
-            "Unknown field '{}' on VAV box '{}' — skipping",
-            field,
-            vb.name
-        ),
-    }
-}
-
-fn set_pfp_box_field(pb: &mut crate::input::PfpBoxInput, field: &str, value: f64) {
-    match field {
-        "min_primary_fraction" => pb.min_primary_fraction = value,
-        "max_primary_flow" => {
-            pb.max_primary_flow = openbse_core::types::AutosizeValue::Value(value)
-        }
-        "secondary_fan_flow" => {
-            pb.secondary_fan_flow = openbse_core::types::AutosizeValue::Value(value)
-        }
-        "reheat_capacity" => pb.reheat_capacity = openbse_core::types::AutosizeValue::Value(value),
-        _ => log::warn!(
-            "Unknown field '{}' on PFP box '{}' — skipping",
-            field,
-            pb.name
-        ),
-    }
-}
-
-fn set_boiler_field(b: &mut BoilerInput, field: &str, value: f64) {
-    match field {
-        "capacity" => b.capacity = openbse_core::types::AutosizeValue::Value(value),
-        "efficiency" => b.efficiency = value,
-        "design_outlet_temp" => b.design_outlet_temp = value,
-        "design_water_flow_rate" => {
-            b.design_water_flow_rate = openbse_core::types::AutosizeValue::Value(value)
-        }
-        _ => log::warn!(
-            "Unknown field '{}' on boiler '{}' — skipping",
-            field,
-            b.name
-        ),
-    }
-}
-
-fn set_chiller_field(c: &mut ChillerInput, field: &str, value: f64) {
-    match field {
-        "capacity" => c.capacity = openbse_core::types::AutosizeValue::Value(value),
-        "cop" => c.cop = value,
-        "design_chw_flow" => c.design_chw_flow = value,
-        "tower_approach" => c.tower_approach = value,
-        "min_plr" => c.min_plr = value,
-        _ => log::warn!(
-            "Unknown field '{}' on chiller '{}' — skipping",
-            field,
-            c.name
-        ),
-    }
-}
-
-fn set_pump_field(p: &mut PumpInput, field: &str, value: f64) {
-    match field {
-        "design_flow_rate" => p.design_flow_rate = openbse_core::types::AutosizeValue::Value(value),
-        "design_head" => p.design_head = value,
-        "motor_efficiency" => p.motor_efficiency = value,
-        "impeller_efficiency" => p.impeller_efficiency = value,
-        "motor_heat_to_fluid_fraction" => p.motor_heat_to_fluid_fraction = value,
-        _ => log::warn!("Unknown field '{}' on pump '{}' — skipping", field, p.name),
-    }
-}
-
-fn set_cooling_tower_field(ct: &mut CoolingTowerInput, field: &str, value: f64) {
-    match field {
-        "design_air_flow" => ct.design_air_flow = Some(value),
-        "design_fan_power" => ct.design_fan_power = value,
-        "design_inlet_water_temp" => ct.design_inlet_water_temp = Some(value),
-        "design_approach" => ct.design_approach = Some(value),
-        "design_range" => ct.design_range = value,
-        _ => log::warn!(
-            "Unknown field '{}' on cooling tower '{}' — skipping",
-            field,
-            ct.name
-        ),
-    }
-}
-
-fn set_heat_exchanger_field(hx: &mut HeatExchangerInput, field: &str, value: f64) {
-    match field {
-        "effectiveness" => hx.effectiveness = value,
-        "design_flow_rate" => {
-            hx.design_flow_rate = openbse_core::types::AutosizeValue::Value(value)
-        }
-        "economizer_threshold" => hx.economizer_threshold = value,
-        _ => log::warn!(
-            "Unknown field '{}' on heat exchanger '{}' — skipping",
-            field,
-            hx.name
-        ),
-    }
-}
-
-fn set_water_heater_field(wh: &mut crate::input::WaterHeaterInput, field: &str, value: f64) {
-    match field {
-        "capacity" => wh.capacity = value,
-        "efficiency" => wh.efficiency = value,
-        "setpoint" | "setpoint_temperature" => wh.setpoint = value,
-        "tank_volume" => wh.tank_volume = value,
-        "ua_standby" => wh.ua_standby = value,
-        "deadband" => wh.deadband = value,
-        "parasitic_power" => wh.parasitic_power = value,
-        _ => log::warn!(
-            "Unknown field '{}' on water heater '{}' — skipping",
-            field,
-            wh.name
-        ),
-    }
-}
-
-fn set_exterior_equipment_field(ext: &mut ExteriorEquipmentInput, field: &str, value: f64) {
-    match field {
-        "power" => ext.power = value,
-        _ => log::warn!(
-            "Unknown field '{}' on exterior equipment '{}' — skipping",
-            field,
-            ext.name
-        ),
-    }
+    // A whole number is written as an integer so integer fields accept it too.
+    let number = if value.fract() == 0.0 && value.abs() < 9.0e15 {
+        Value::Number((value as i64).into())
+    } else {
+        Value::Number(value.into())
+    };
+    map.insert(Value::String(key.to_string()), number);
+    Ok(())
 }
 
 // ─── Sweep Expansion ─────────────────────────────────────────────────────────
@@ -760,9 +346,9 @@ mod tests {
     use super::*;
     use crate::input::SweepInput;
 
-    /// Helper: create a minimal ModelInput for testing overrides.
-    fn test_model() -> ModelInput {
-        let yaml = r#"
+    use crate::input::{EquipmentInput, ModelInput, PlantEquipmentInput};
+
+    const TEST_MODEL: &str = r#"
 simulation:
   timesteps_per_hour: 1
   start_month: 1
@@ -811,97 +397,101 @@ air_loops:
     zone_terminals:
       - zone: TestZone
 "#;
-        crate::input::parse_model_yaml(yaml).expect("test model should parse")
+
+    /// The test model with `overrides` applied.
+    fn overridden(pairs: &[(&str, f64)]) -> Result<ModelInput, String> {
+        let (mut tree, _) = crate::input::parse_model_tree(TEST_MODEL).unwrap();
+        let overrides: HashMap<String, f64> =
+            pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        apply_overrides(&mut tree, &overrides).map_err(|e| e.to_string())?;
+        crate::input::parse_model_value(tree).map_err(|e| e.to_string())
     }
 
     #[test]
     fn test_apply_overrides_boiler_efficiency() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("Boiler-1.efficiency".to_string(), 0.95);
-
-        apply_overrides(&mut model, &overrides).unwrap();
-
-        // Verify the boiler efficiency was changed
-        let boiler = match &model.plant_loops[0].supply_equipment[0] {
-            PlantEquipmentInput::Boiler(b) => b,
-            _ => panic!("expected boiler"),
+        let model = overridden(&[("Boiler-1.efficiency", 0.95)]).unwrap();
+        let PlantEquipmentInput::Boiler(boiler) = &model.plant_loops[0].supply_equipment[0] else {
+            panic!("expected boiler")
         };
         assert!((boiler.efficiency - 0.95).abs() < 1e-10);
     }
 
     #[test]
-    fn test_apply_overrides_zone_volume() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("TestZone.volume".to_string(), 200.0);
-
-        apply_overrides(&mut model, &overrides).unwrap();
+    fn test_apply_overrides_zone_and_thermostat() {
+        let model = overridden(&[
+            ("TestZone.volume", 200.0),
+            ("TestTstat.heating_setpoint", 22.0),
+        ])
+        .unwrap();
         assert!((model.zones[0].volume - 200.0).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_apply_overrides_thermostat() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("TestTstat.heating_setpoint".to_string(), 22.0);
-
-        apply_overrides(&mut model, &overrides).unwrap();
         assert!((model.thermostats[0].heating_setpoint - 22.0).abs() < 1e-10);
     }
 
     #[test]
-    fn test_apply_overrides_fan() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("Supply Fan.impeller_efficiency".to_string(), 0.89);
-
-        apply_overrides(&mut model, &overrides).unwrap();
-
-        let fan = match &model.air_loops[0].equipment[0] {
-            EquipmentInput::Fan(f) => f,
-            _ => panic!("expected fan"),
+    fn test_apply_overrides_fan_and_coil() {
+        let model = overridden(&[
+            ("Supply Fan.impeller_efficiency", 0.89),
+            ("DX Coil.cop", 4.5),
+        ])
+        .unwrap();
+        let EquipmentInput::Fan(fan) = &model.air_loops[0].equipment[0] else {
+            panic!("expected fan")
         };
         assert!((fan.impeller_efficiency - 0.89).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_apply_overrides_cooling_coil() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("DX Coil.cop".to_string(), 4.5);
-
-        apply_overrides(&mut model, &overrides).unwrap();
-
-        let coil = match &model.air_loops[0].equipment[1] {
-            EquipmentInput::CoolingCoil(c) => c,
-            _ => panic!("expected cooling coil"),
+        let EquipmentInput::CoolingCoil(coil) = &model.air_loops[0].equipment[1] else {
+            panic!("expected cooling coil")
         };
         assert!((coil.cop - 4.5).abs() < 1e-10);
     }
 
+    /// Fields the old hand-written setters never covered now work too.
+    #[test]
+    fn test_apply_overrides_any_numeric_field() {
+        let model = overridden(&[
+            ("Boiler-1.design_outlet_temp", 70.0),
+            ("simulation.timesteps_per_hour", 4.0),
+        ])
+        .unwrap();
+        let PlantEquipmentInput::Boiler(boiler) = &model.plant_loops[0].supply_equipment[0] else {
+            panic!("expected boiler")
+        };
+        assert!((boiler.design_outlet_temp - 70.0).abs() < 1e-10);
+        assert_eq!(model.simulation.timesteps_per_hour, 4);
+    }
+
+    #[test]
+    fn test_apply_overrides_misspelt_field_is_an_error() {
+        let e = overridden(&[("Boiler-1.efficency", 0.95)]).unwrap_err();
+        assert!(e.contains("efficency"), "{e}");
+    }
+
     #[test]
     fn test_apply_overrides_component_not_found() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("NonExistent.efficiency".to_string(), 0.95);
-
-        let result = apply_overrides(&mut model, &overrides);
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            ParametricError::ComponentNotFound(_)
-        ));
+        let e = overridden(&[("NonExistent.efficiency", 0.95)]).unwrap_err();
+        assert!(e.contains("Component not found"), "{e}");
     }
 
     #[test]
     fn test_apply_overrides_invalid_key() {
-        let mut model = test_model();
-        let mut overrides = HashMap::new();
-        overrides.insert("no_dot_in_key".to_string(), 0.95);
+        assert!(overridden(&[("no_dot_in_key", 0.95)]).is_err());
+    }
 
-        let result = apply_overrides(&mut model, &overrides);
-        assert!(result.is_err());
+    #[test]
+    fn test_apply_overrides_ambiguous_name() {
+        let mut tree: Value =
+            serde_yaml::from_str("a:\n  - name: X\n    p: 1\nb:\n  - name: X\n    p: 2\n").unwrap();
+        let overrides = HashMap::from([("X.p".to_string(), 3.0)]);
+        let e = apply_overrides(&mut tree, &overrides).unwrap_err();
+        assert!(
+            matches!(e, ParametricError::AmbiguousComponent { .. }),
+            "{e}"
+        );
+        // The object that already has the field wins.
+        let overrides = HashMap::from([("X.q".to_string(), 3.0)]);
+        let mut tree: Value =
+            serde_yaml::from_str("a:\n  - name: X\n    p: 1\nb:\n  - name: X\n    q: 2\n").unwrap();
+        apply_overrides(&mut tree, &overrides).unwrap();
+        assert_eq!(tree["b"][0]["q"].as_f64(), Some(3.0));
     }
 
     #[test]

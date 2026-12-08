@@ -58,6 +58,10 @@
       "$ref": "#/$defs/Parametrics",
       "description": "Optional parametric run definitions for batch analysis."
     },
+    "uncertainty": {
+      "$ref": "#/$defs/UncertaintySettings",
+      "description": "Optional settings for 'openbse uncertainty'. Used only by that command; a plain run ignores them and simulates the base values."
+    },
     "schedules": {
       "type": "array",
       "items": { "$ref": "#/$defs/Schedule" },
@@ -1544,7 +1548,7 @@
         "overrides": {
           "type": "object",
           "additionalProperties": { "type": "number" },
-          "description": "Scalar parameter overrides as 'ComponentName.field_name': value pairs. The component name must match a named object in the model (zone, thermostat, material, fan, coil, boiler, chiller, etc.). The field name must be a numeric field on that component (e.g., efficiency, cop, capacity, heating_setpoint)."
+          "description": "Scalar parameter overrides as 'ComponentName.field_name': value pairs. The component name must match the 'name' of an object anywhere in the model (zone, thermostat, material, construction, fan, coil, boiler, chiller, gain, etc.); a top-level settings section can be named instead (e.g. 'simulation.timesteps_per_hour'). The field can be any numeric field of that object, including one not written in the model; an unknown or misspelt field, a missing component or an ambiguous name is an error."
         },
         "includes": {
           "type": "array",
@@ -1596,6 +1600,51 @@
         "min": { "type": "number", "description": "Start value (inclusive)." },
         "max": { "type": "number", "description": "End value (inclusive)." },
         "step": { "type": "number", "exclusiveMinimum": 0, "description": "Step size between values." }
+      }
+    },
+
+    "UncertaintySettings": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Settings for an uncertainty or sensitivity analysis, run with 'openbse uncertainty model.yaml'. The uncertain inputs are the values written with the !uncertain tag (see UncertainValue). Command-line flags override these settings.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["oat", "factorial", "lhs"],
+          "default": "oat",
+          "description": "oat: one-at-a-time screening, the base run plus each input at its min and at its max (2n+1 runs). factorial: every combination of min, base and max (3^n runs), refused when that exceeds max_runs. lhs: Latin hypercube sampling (McKay et al. 1979), the base run plus 'samples' sampled runs."
+        },
+        "samples": {
+          "oneOf": [
+            { "type": "integer", "minimum": 1 },
+            { "type": "string", "const": "unlimited" }
+          ],
+          "description": "Number of Latin hypercube samples (lhs mode). Default max(10 x number of inputs, 20). 'unlimited' runs successive Latin hypercube blocks of block_size until stopped with Ctrl-C; finished runs are kept."
+        },
+        "seed": { "type": "integer", "minimum": 0, "default": 1, "description": "Random seed for lhs mode. The same seed gives the same samples." },
+        "max_runs": { "type": "integer", "minimum": 1, "default": 500, "description": "Largest factorial design allowed. A factorial with more runs is refused before anything is simulated." },
+        "block_size": { "type": "integer", "minimum": 1, "default": 20, "description": "Samples per Latin hypercube block when samples is 'unlimited'." },
+        "hourly_csv": { "type": "boolean", "default": false, "description": "Also write each run's timestep results CSV into '<stem>_uncertainty/'." }
+      }
+    },
+
+    "UncertainValue": {
+      "type": "object",
+      "required": ["value", "min", "max"],
+      "additionalProperties": false,
+      "description": "An uncertain numeric input, written in place of any number with the YAML tag !uncertain, e.g. 'u_factor: !uncertain { value: 0.5, min: 0.35, max: 0.8 }'. A plain run and parametric runs use 'value'; 'openbse uncertainty' varies it between min and max. Not allowed inside 'parametrics' or 'uncertainty'.",
+      "properties": {
+        "value": { "type": "number", "description": "Base value, used by every run that is not varying this input." },
+        "min": { "type": "number", "description": "Lowest value. Must not exceed 'value'." },
+        "max": { "type": "number", "description": "Highest value. Must not be below 'value'." },
+        "distribution": {
+          "type": "string",
+          "enum": ["uniform", "triangular"],
+          "default": "uniform",
+          "description": "Distribution sampled in lhs mode. triangular has its mode at 'value'. Ignored by oat and factorial, which use min, value and max."
+        },
+        "name": { "type": "string", "description": "Label for this input in results. Default: the nearest named object plus the field path, e.g. 'Wall.layers[1].thickness'." },
+        "integer": { "type": "boolean", "default": false, "description": "Round sampled values to whole numbers, for integer fields." }
       }
     },
 

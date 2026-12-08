@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Uncertainty and sensitivity analysis** (`openbse uncertainty model.yaml`). Any numeric input can be written as `!uncertain { value, min, max }`; plain and parametric runs use `value`. Three modes: one-at-a-time screening (2n+1 runs, the default), full factorial over min/base/max (3^n runs, refused above `max_runs`, default 500) and Latin hypercube sampling (seeded, to a sample count or `unlimited` until Ctrl-C). Writes `<stem>_uncertainty_runs.csv` (a row per run: inputs, annual end uses, unmet hours) and `<stem>_uncertainty_summary.csv` (base, min, max, mean, standard deviation, percentiles, input ranking), both kept up to date after every run, so a stopped analysis keeps its finished runs. Hourly CSVs per run are optional (`--hourly`). Settings go in a top-level `uncertainty:` section or on the command line.
+- **Editor**: a ± button beside numeric fields makes a value uncertain and edits its range; a new Uncertainty tab lists the uncertain inputs, sets the mode, runs and stops the analysis, and shows the summary.
+
+### Changed
+- **Parametric overrides** (`Component.field`) reach any numeric field of any named object, or a top-level settings section (`simulation.timesteps_per_hour`), including fields not written in the model. A misspelt field, a missing component or an ambiguous name is an error instead of being ignored.
+
+### Fixed
+- Parametric runs wrote each run's results twice (`<run>.csv` and `<stem>_<run>_results.csv`) and kept every run's timestep results in memory until the end. Each run now writes `<stem>_<run>_results.csv` once and frees its results.
+
 ## [0.8.1] - 2026-11-26
 
 v0.8.1 adds the ASHRAE 140 Section 7.2.3 in-depth cases, so the v0.8.1 submission omits no case. No gated 140 result and no shipped model's result changes.

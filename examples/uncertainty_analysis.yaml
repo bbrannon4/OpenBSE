@@ -1,0 +1,168 @@
+# OpenBSE Example: Uncertainty and Sensitivity Analysis
+#
+# Any number can be marked uncertain where it is written:
+#
+#     u_factor: !uncertain { value: 0.5, min: 0.35, max: 0.8 }
+#
+# `value` is the base assumption. A plain run uses it and ignores the range:
+#
+#     openbse uncertainty_analysis.yaml              # the base model, unchanged
+#
+# The analysis runs the design in the `uncertainty:` section below:
+#
+#     openbse uncertainty uncertainty_analysis.yaml
+#     openbse uncertainty uncertainty_analysis.yaml --mode lhs --samples 50 --seed 42
+#     openbse uncertainty uncertainty_analysis.yaml --mode lhs --samples unlimited
+#
+# It writes:
+#   uncertainty_analysis_uncertainty_runs.csv     one row per run: inputs, annual
+#                                                 end uses [kWh], unmet hours
+#   uncertainty_analysis_uncertainty_summary.csv  statistics and input rankings
+#
+# Ctrl-C stops after the current run and keeps every finished run.
+
+simulation:
+  timesteps_per_hour: 1
+  start_month: 1
+  start_day: 1
+  end_month: 1
+  end_day: 7        # One week, so the example runs in seconds
+
+weather_files:
+  - "../140_tests/weather/725650TYCST.epw"
+
+design_days:
+  - name: Winter Design Day
+    design_temp: -17.8
+    daily_range: 0.0
+    humidity_type: wetbulb
+    humidity_value: -17.8
+    pressure: 101325.0
+    wind_speed: 2.3
+    month: 1
+    day: 21
+    day_type: winter
+
+# ─── Envelope ─────────────────────────────────────────────────────────────────
+
+simple_constructions:
+  - name: Heavy Wall
+    u_factor: !uncertain { value: 0.5, min: 0.35, max: 0.8 }
+    thermal_capacity: 200000.0
+    solar_absorptance: 0.6
+    thermal_absorptance: 0.9
+
+window_constructions:
+  - name: Double Pane
+    u_factor: 2.7
+    shgc: !uncertain { value: 0.39, min: 0.25, max: 0.5 }
+
+zones:
+  - name: Office
+    volume: 300.0
+    floor_area: 100.0
+
+surfaces:
+  - name: Office South Wall
+    zone: Office
+    type: wall
+    construction: Heavy Wall
+    area: 30.0
+    azimuth: 180.0
+    tilt: 90.0
+    boundary: outdoor
+
+  - name: Office South Window
+    zone: Office
+    type: window
+    construction: Double Pane
+    area: 6.0
+    azimuth: 180.0
+    tilt: 90.0
+    boundary: outdoor
+    parent_surface: Office South Wall
+
+  - name: Office North Wall
+    zone: Office
+    type: wall
+    construction: Heavy Wall
+    area: 30.0
+    azimuth: 0.0
+    tilt: 90.0
+    boundary: outdoor
+
+  - name: Office Roof
+    zone: Office
+    type: roof
+    construction: Heavy Wall
+    area: 100.0
+    azimuth: 0.0
+    tilt: 0.0
+    boundary: outdoor
+
+  - name: Office Floor
+    zone: Office
+    type: floor
+    construction: Heavy Wall
+    area: 100.0
+    azimuth: 0.0
+    tilt: 180.0
+    boundary: ground
+
+# ─── HVAC ─────────────────────────────────────────────────────────────────────
+
+air_loops:
+  - name: RTU
+    controls:
+      heating_supply_temp: 35.0
+      cooling_supply_temp: 13.0
+      design_zone_flow: 0.5
+    equipment:
+      - type: heating_coil
+        name: Heating Coil
+        source: electric
+        capacity: autosize
+        setpoint: 35.0
+      - type: fan
+        name: Supply Fan
+        source: constant_volume
+        design_flow_rate: autosize
+        pressure_rise: !uncertain { value: 600.0, min: 450.0, max: 800.0 }
+        impeller_efficiency: 0.71
+        motor_efficiency: 0.9
+    zone_terminals:
+      - zone: Office
+
+thermostats:
+  - name: Office Thermostat
+    zones: [Office]
+    heating_setpoint: !uncertain { value: 21.0, min: 20.0, max: 22.0, name: Heating setpoint }
+    cooling_setpoint: 24.0
+
+infiltration:
+  - name: Office Infiltration
+    zones: [Office]
+    # Infiltration is the least certain input: a triangular distribution
+    # peaking at the base value.
+    design_flow_rate: !uncertain { value: 0.03, min: 0.01, max: 0.08, distribution: triangular }
+    constant_coefficient: 1.0
+
+schedules:
+  - name: OccupiedHours
+    weekday: [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    weekend: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+lights:
+  - name: Office Lights
+    zones: [Office]
+    power: !uncertain { value: 900.0, min: 600.0, max: 1100.0 }
+    schedule: OccupiedHours
+
+# ─── Uncertainty analysis ─────────────────────────────────────────────────────
+# Settings for `openbse uncertainty`; command-line flags override them.
+
+uncertainty:
+  mode: oat           # oat (2n+1 runs) | factorial (3^n runs) | lhs (Latin hypercube)
+  samples: 50         # lhs only; or `unlimited` to run until Ctrl-C
+  seed: 42            # lhs only; the same seed gives the same runs
+  hourly_csv: false   # true writes each run's hourly CSV to uncertainty_analysis_uncertainty/

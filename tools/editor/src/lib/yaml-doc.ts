@@ -8,9 +8,14 @@
  *
  * `!zone <name>` (a surface's interzone boundary) reads as `{ zone: name }`
  * and is written back with its tag.
+ *
+ * `!uncertain { value, min, max }` (an uncertain input) reads as
+ * `{ "!uncertain": { value, min, max } }` and is written back as a tagged
+ * flow map.
  */
 import { Document, isMap, isScalar, isSeq, parseDocument, Scalar, YAMLMap, YAMLSeq } from "yaml";
-import type { Node, Pair, ScalarTag } from "yaml";
+import type { CollectionTag, Node, Pair, ScalarTag } from "yaml";
+import { isUncertain, UNCERTAIN_KEY } from "./uncertain";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type Model = Record<string, any>;
@@ -21,7 +26,31 @@ const zoneTag: ScalarTag = {
   resolve: (str: string) => ({ zone: str }),
 };
 
-const PARSE: { customTags: ScalarTag[] } = { customTags: [zoneTag] };
+// The tagged map is wrapped as `{ "!uncertain": map }`, keeping the map's
+// source range so an edit replaces it in place.
+const uncertainTag: CollectionTag = {
+  tag: "!uncertain",
+  collection: "map",
+  identify: () => false,
+  resolve: (map) => {
+    const wrapper = new YAMLMap();
+    wrapper.items.push({ key: UNCERTAIN_KEY, value: map } as unknown as Pair<unknown, unknown>);
+    wrapper.range = map.range;
+    wrapper.tag = "!uncertain";
+    return wrapper;
+  },
+};
+
+const PARSE: { customTags: (ScalarTag | CollectionTag)[] } = { customTags: [zoneTag, uncertainTag] };
+
+/** The flow text of an uncertain value's map, without its tag. */
+function uncertainFlowText(value: { [UNCERTAIN_KEY]: object }): string {
+  const doc = new Document(undefined, PARSE);
+  const map = doc.createNode(value[UNCERTAIN_KEY]) as YAMLMap;
+  map.flow = true;
+  doc.contents = map;
+  return doc.toString({ lineWidth: 0 }).replace(/\n$/, "");
+}
 
 export interface LoadedModel {
   /** The file's text, which a save edits. */
@@ -96,6 +125,12 @@ function isZoneBoundary(key: string | null, v: unknown): v is { zone: string } {
 
 /** A node for `value`; under a `boundary` key, `{ zone }` becomes `!zone`. */
 function makeNode(doc: Document, value: unknown, key: string | null): Node {
+  if (isUncertain(value)) {
+    const map = doc.createNode(value[UNCERTAIN_KEY]) as YAMLMap;
+    map.flow = true;
+    map.tag = "!uncertain";
+    return map;
+  }
   if (isZoneBoundary(key, value)) {
     const s = new Scalar(value.zone);
     s.tag = "!zone";
@@ -239,10 +274,37 @@ class Editor {
     }
   }
 
+  /**
+   * Replace an uncertain value, or a plain value with one. A tag sits before
+   * its node's range, so an existing `!uncertain` tag is cut along with it.
+   */
+  private replaceUncertain(node: Node, next: unknown, key: string | null) {
+    let start = node.range![0];
+    const end = node.range![1];
+    if (isMap(node) && node.tag === "!uncertain") {
+      const t = this.src.lastIndexOf("!uncertain", start);
+      if (t < 0 || this.src.slice(t + "!uncertain".length, start).trim() !== "") throw new Error("tag not found");
+      start = t;
+    }
+    if (isUncertain(next)) {
+      this.push(start, end, `!uncertain ${uncertainFlowText(next)}`);
+    } else if (!isPlainObject(next) && !Array.isArray(next)) {
+      this.push(start, end, this.scalarText(null, next));
+    } else {
+      const doc = new Document(undefined, PARSE);
+      const made = makeNode(doc, next, key);
+      if (isMap(made) || isSeq(made)) made.flow = true;
+      doc.contents = made as YAMLMap;
+      this.push(start, end, doc.toString({ lineWidth: 0 }).replace(/\n$/, ""));
+    }
+  }
+
   /** Edit `node` (whose value is `base`) to hold `next`. */
   private node(node: Node | null, base: unknown, next: unknown, key: string | null, owner: Pair<unknown, unknown> | null) {
     if (!node || !node.range) throw new Error("node without source");
-    if (isMap(node) && node.tag !== "!zone" && isPlainObject(base) && isPlainObject(next) && !isZoneBoundary(key, next)) {
+    if (isUncertain(base) || isUncertain(next) || (isMap(node) && node.tag === "!uncertain")) {
+      this.replaceUncertain(node, next, key);
+    } else if (isMap(node) && node.tag !== "!zone" && isPlainObject(base) && isPlainObject(next) && !isZoneBoundary(key, next)) {
       this.map(node, base, next);
     } else if (isSeq(node) && Array.isArray(base) && Array.isArray(next)) {
       this.seq(node, base, next);
