@@ -3,9 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { ClassBrowser } from "./components/ClassBrowser";
-import { ObjectEditor } from "./components/ObjectEditor";
-import { OutputsEditor } from "./components/OutputsEditor";
+import { ClassEditor } from "./components/ClassEditor";
 import { SimulationPanel } from "./components/SimulationPanel";
+import { RunSimulationView } from "./components/RunSimulationView";
+import { RunParametricView } from "./components/RunParametricView";
+import { GeometryView } from "./components/GeometryView";
+import { OpenMenu, StageSwitch, SubTabs } from "./components/AppNav";
 import { ResultsView } from "./components/ResultsView";
 import { NetworkView } from "./components/NetworkView";
 import { ParametricView } from "./components/ParametricView";
@@ -20,11 +23,11 @@ import { parseCsv } from "./lib/csv";
 import { loadSettings, saveSettings, type UnitSystem } from "./lib/units";
 import { parseModel, serializeModel, type Model } from "./lib/yaml-doc";
 import { baseModel } from "./lib/uncertain";
+import { FIRST_PAGE, stageOf, type Stage, type ViewId } from "./lib/navigation";
+import { useSimulationRun } from "./lib/useSimulationRun";
 import logoSvg from "./assets/logo.svg";
 import "./App.css";
 
-
-type ViewMode = "edit" | "network" | "charts" | "parametric" | "uncertainty" | "energy" | "comfort";
 
 function yieldToUI(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -63,7 +66,14 @@ function App() {
   );
   const [filePath, setFilePath] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
-  const [viewMode, setViewMode] = useState<ViewMode>("edit");
+  const [view, setView] = useState<ViewId>("inputs");
+  // Each stage reopens on the page it was left on.
+  const [lastPage, setLastPage] = useState<Record<Stage, ViewId>>(FIRST_PAGE);
+  const goTo = useCallback((next: ViewId) => {
+    setView(next);
+    setLastPage((prev) => ({ ...prev, [stageOf(next)]: next }));
+  }, []);
+  const goToStage = useCallback((stage: Stage) => setView(lastPage[stage]), [lastPage]);
   const [helpOpen, setHelpOpen] = useState(false);
   const [unitSystem, setUnitSystem] = useState<UnitSystem>(() => loadSettings().unitSystem);
 
@@ -279,8 +289,8 @@ function App() {
       setSelectedVarIndices(new Set());
     }
     setResultsLoading(false);
-    if (viewMode !== "charts") setViewMode("charts");
-  }, [loadAndParseCsv, resultsCases.length, viewMode]);
+    if (stageOf(view) !== "results") goTo("charts");
+  }, [loadAndParseCsv, resultsCases.length, view, goTo]);
 
   const handleOpenFolder = useCallback(async () => {
     const selected = await open({
@@ -347,8 +357,20 @@ function App() {
   }, [loadAndParseCsv, loadText]);
 
   // ===== Simulation results auto-load =====
+  // Read at completion time, not when the run started
+  const modelRef = useRef(model);
+  useEffect(() => {
+    modelRef.current = model;
+  }, [model]);
   const handleSimulationComplete = useCallback(
-    async (csvPath: string) => {
+    async (csvPath: string | null) => {
+      const sim = (modelRef.current.simulation ?? {}) as Record<string, unknown>;
+      // Design-loads runs write JSON, not a results CSV; stay on the Run page.
+      if (!csvPath || sim.run_mode === "design_loads") return;
+      const params = modelRef.current.parametrics as { runs?: unknown[]; sweeps?: unknown[] } | undefined;
+      const parametric =
+        sim.run_parametrics !== false && (params?.runs?.length ?? 0) + (params?.sweeps?.length ?? 0) > 0;
+      const resultsPage: ViewId = parametric ? "results-parametric" : "charts";
       setResultsLoading(true);
 
       // Scan the output folder for all CSV files the engine produced
@@ -381,7 +403,7 @@ function App() {
           setResultsActiveIdx(0);
           setSelectedVarIndices(new Set());
           setResultsLoading(false);
-          setViewMode("charts");
+          goTo(resultsPage);
           return;
         }
       } catch {
@@ -396,10 +418,12 @@ function App() {
         setSelectedVarIndices(new Set());
       }
       setResultsLoading(false);
-      setViewMode("charts");
+      goTo(resultsPage);
     },
-    [loadAndParseCsv]
+    [loadAndParseCsv, goTo]
   );
+
+  const sim = useSimulationRun(filePath, dirty, handleSave, handleSimulationComplete);
 
   // ===== Menu events =====
   useEffect(() => {
@@ -434,60 +458,40 @@ function App() {
   const resultsName = activeResult?.name ?? null;
   const activeParsed = activeResult?.parsed ?? null;
 
+  const resultsStatus = (
+    <>
+      {resultsName ? (
+        <span className="results-loaded-badge" title={activeResult?.path ?? ""}>
+          {resultsName}
+          {resultsCases.length > 1 && ` (+${resultsCases.length - 1})`}
+        </span>
+      ) : (
+        <span className="results-none-badge">No results loaded</span>
+      )}
+      {selectedVarIndices.size > 0 && (
+        <button className="btn-header btn-small" onClick={clearAllVariables} title="Clear all selected variables">
+          Clear {selectedVarIndices.size} vars
+        </button>
+      )}
+    </>
+  );
+
   return (
     <div className="app">
       <header className="app-header">
         <img src={logoSvg} alt="OpenBSE Workbench" className="header-logo" />
-        <div className="header-open-actions">
-          <button className="btn-header" onClick={handleOpenFolder}
-            title="Open project folder (auto-finds YAML model + CSV results)">
-            Open Folder
-          </button>
-          <button className="btn-header" onClick={handleOpen}
-            title="Open YAML model file">
-            Open YAML
-          </button>
-          <button className="btn-header" onClick={handleLoadResultsFile}
-            title="Open results CSV file">
-            Open CSV
-          </button>
-        </div>
-        <span className="header-filename">
+        <OpenMenu
+          items={[
+            { label: "Project Folder...", hint: "Model and results together", onClick: handleOpenFolder },
+            { label: "Model (YAML)...", hint: "Cmd+O", onClick: handleOpen },
+            { label: "Results (CSV)...", hint: "One or more results files", onClick: handleLoadResultsFile },
+          ]}
+        />
+        <span className="header-filename" title={filePath ?? undefined}>
           {fileName}{dirty && " *"}
         </span>
-        <nav className="view-mode-tabs">
-          <button className={`view-tab ${viewMode === "edit" ? "active" : ""}`}
-            onClick={() => setViewMode("edit")}>&#9998; Edit</button>
-          <button className={`view-tab ${viewMode === "network" ? "active" : ""}`}
-            onClick={() => setViewMode("network")}>&#9741; Network</button>
-          <button className={`view-tab ${viewMode === "charts" ? "active" : ""}`}
-            onClick={() => setViewMode("charts")}>&#9776; Charts</button>
-          <button className={`view-tab ${viewMode === "parametric" ? "active" : ""}`}
-            onClick={() => setViewMode("parametric")}>&#8644; Parametric</button>
-          <button className={`view-tab ${viewMode === "uncertainty" ? "active" : ""}`}
-            onClick={() => setViewMode("uncertainty")}
-            title="Uncertain inputs and uncertainty / sensitivity analysis">&#177; Uncertainty</button>
-          <button className={`view-tab ${viewMode === "energy" ? "active" : ""}`}
-            onClick={() => setViewMode("energy")}>&#9889; Energy</button>
-          <button className={`view-tab ${viewMode === "comfort" ? "active" : ""}`}
-            onClick={() => setViewMode("comfort")}>&#9681; Comfort</button>
-        </nav>
-        <div className="header-results-status">
-          {resultsName ? (
-            <span className="results-loaded-badge" title={activeResult?.path ?? ""}>
-              {resultsName}
-              {resultsCases.length > 1 && ` (+${resultsCases.length - 1})`}
-            </span>
-          ) : (
-            <span className="results-none-badge">No results</span>
-          )}
-          {selectedVarIndices.size > 0 && (
-            <button className="btn-header btn-small" onClick={clearAllVariables}
-              title="Clear all selected variables">
-              Clear {selectedVarIndices.size} vars
-            </button>
-          )}
-        </div>
+        <StageSwitch view={view} onSelectStage={goToStage} />
+        <span className="header-spacer" />
         <button
           className={`btn-header btn-unit-toggle ${unitSystem === "IP" ? "active" : ""}`}
           onClick={toggleUnitSystem}
@@ -498,11 +502,21 @@ function App() {
         <button className="btn-header btn-help" onClick={() => setHelpOpen(true)}
           title="Help &amp; usage guide">?</button>
       </header>
+      <SubTabs view={view} onSelect={goTo} right={stageOf(view) === "results" ? resultsStatus : undefined} />
 
       <HelpDialog open={helpOpen} onClose={() => setHelpOpen(false)} />
 
-      {viewMode === "edit" ? (
-        <>
+      <main className="app-main">{renderView()}</main>
+
+      {/* Run › Simulation is the full-size version of this bar */}
+      {view !== "run-simulation" && <SimulationPanel modelPath={filePath} sim={sim} />}
+    </div>
+  );
+
+  function renderView() {
+    switch (view) {
+      case "inputs":
+        return (
           <div className="app-body">
             <ClassBrowser
               classes={classes}
@@ -512,69 +526,7 @@ function App() {
             />
             <div className="editor-panel">
               {selectedClass ? (
-                selectedClass.key === "outputs" ? (
-                  // Dedicated output variable picker
-                  <OutputsEditor
-                    instances={getInstances("outputs")}
-                    onUpdate={(updated) => updateModel("outputs", updated.length > 0 ? updated : undefined)}
-                  />
-                ) : selectedClass.isArray ? (
-                  <ObjectEditor
-                    classInfo={selectedClass}
-                    instances={getInstances(selectedClass.key) as Record<string, unknown>[]}
-                    model={model}
-                    onUpdate={(idx, updated) => {
-                      const arr = [...getInstances(selectedClass.key)];
-                      arr[idx] = updated;
-                      updateModel(selectedClass.key, arr);
-                    }}
-                    onAdd={() => {
-                      const arr = [...getInstances(selectedClass.key)];
-                      const newObj: Record<string, unknown> = {};
-                      const schema = selectedClass.itemSchema;
-                      if (schema.properties) {
-                        for (const f of Object.values(schema.properties)) {
-                          if (f.constValue !== undefined) newObj[f.name] = f.constValue;
-                          else if (f.required && f.default !== undefined) newObj[f.name] = f.default;
-                          else if (f.required && f.type === "string") newObj[f.name] = "";
-                        }
-                      }
-                      arr.push(newObj);
-                      updateModel(selectedClass.key, arr);
-                    }}
-                    onDuplicate={(idx) => {
-                      const arr = [...getInstances(selectedClass.key)];
-                      const dup = JSON.parse(JSON.stringify(arr[idx]));
-                      if (dup.name) dup.name = dup.name + " (copy)";
-                      arr.splice(idx + 1, 0, dup);
-                      updateModel(selectedClass.key, arr);
-                    }}
-                    onDelete={(idx) => {
-                      const arr = [...getInstances(selectedClass.key)];
-                      arr.splice(idx, 1);
-                      updateModel(selectedClass.key, arr.length > 0 ? arr : undefined);
-                    }}
-                    onMove={(idx, direction) => {
-                      const arr = [...getInstances(selectedClass.key)];
-                      const newIdx = direction === "up" ? idx - 1 : idx + 1;
-                      if (newIdx < 0 || newIdx >= arr.length) return;
-                      [arr[idx], arr[newIdx]] = [arr[newIdx], arr[idx]];
-                      updateModel(selectedClass.key, arr);
-                    }}
-                  />
-                ) : (
-                  <ObjectEditor
-                    classInfo={selectedClass}
-                    instances={
-                      model[selectedClass.key] !== undefined
-                        ? [model[selectedClass.key]] : [{}]
-                    }
-                    model={model}
-                    onUpdate={(_idx, updated) => updateModel(selectedClass.key, updated)}
-                    onAdd={() => {}} onDuplicate={() => {}}
-                    onDelete={() => {}} onMove={() => {}}
-                  />
-                )
+                <ClassEditor classInfo={selectedClass} model={model} updateModel={updateModel} />
               ) : (
                 <div className="empty-state">
                   <p>Select an object class from the left panel to begin editing.</p>
@@ -583,65 +535,92 @@ function App() {
               )}
             </div>
           </div>
-          <SimulationPanel
-            modelPath={filePath} dirty={dirty}
-            onSave={handleSave} onSimulationComplete={handleSimulationComplete}
+        );
+      case "geometry":
+        return <GeometryView model={modelAtBase} />;
+      case "network":
+        return (
+          <NetworkView
+            model={modelAtBase}
+            parsedCsv={activeParsed}
+            selectedVarIndices={selectedVarIndices}
+            onToggleVariable={toggleVariable}
+            onSetVariables={setVariables}
+            onClearVariables={clearAllVariables}
+            resultsCases={resultsCases}
+            activeCaseIdx={resultsActiveIdx}
+            onCaseChange={(idx) => { setResultsActiveIdx(idx); setSelectedVarIndices(new Set()); }}
+            resultsLoading={resultsLoading}
+            unitSystem={unitSystem}
           />
-        </>
-      ) : viewMode === "network" ? (
-        <NetworkView
-          model={modelAtBase}
-          parsedCsv={activeParsed}
-          selectedVarIndices={selectedVarIndices}
-          onToggleVariable={toggleVariable}
-          onSetVariables={setVariables}
-          onClearVariables={clearAllVariables}
-          resultsCases={resultsCases}
-          activeCaseIdx={resultsActiveIdx}
-          onCaseChange={(idx) => { setResultsActiveIdx(idx); setSelectedVarIndices(new Set()); }}
-          resultsLoading={resultsLoading}
-          unitSystem={unitSystem}
-        />
-      ) : viewMode === "parametric" ? (
-        <ParametricView
-          cases={resultsCases}
-          model={model}
-          unitSystem={unitSystem}
-          loadAndParseCsv={loadAndParseCsv}
-          setCases={setResultsCases}
-        />
-      ) : viewMode === "uncertainty" ? (
-        <UncertaintyView
-          model={model}
-          modelPath={filePath}
-          dirty={dirty}
-          onSave={handleSave}
-          onModelChange={replaceModel}
-        />
-      ) : viewMode === "comfort" ? (
-        <ComfortView modelPath={filePath} reloadKey={resultsCases} unitSystem={unitSystem} />
-      ) : viewMode === "energy" ? (
-        <EnergyView
-          cases={resultsCases}
-          activeCaseIdx={resultsActiveIdx}
-          setActiveCaseIdx={setResultsActiveIdx}
-          loading={resultsLoading}
-          unitSystem={unitSystem}
-        />
-      ) : (
-        <ResultsView
-          cases={resultsCases}
-          activeCaseIdx={resultsActiveIdx}
-          setActiveCaseIdx={setResultsActiveIdx}
-          loading={resultsLoading}
-          selectedVarIndices={selectedVarIndices}
-          onToggleVariable={toggleVariable}
-          onClearVariables={clearAllVariables}
-          unitSystem={unitSystem}
-        />
-      )}
-    </div>
-  );
+        );
+      case "run-simulation":
+        return (
+          <RunSimulationView
+            model={model}
+            modelPath={filePath}
+            sim={sim}
+            updateModel={updateModel}
+            onOpenParametric={() => goTo("run-parametric")}
+          />
+        );
+      case "run-parametric":
+        return (
+          <RunParametricView
+            classInfo={classes.find((c) => c.key === "parametrics") ?? null}
+            model={model}
+            updateModel={updateModel}
+            onOpenResults={() => goTo("results-parametric")}
+          />
+        );
+      case "run-uncertainty":
+      case "results-uncertainty":
+        return (
+          <UncertaintyView
+            model={model}
+            modelPath={filePath}
+            dirty={dirty}
+            onSave={handleSave}
+            onModelChange={replaceModel}
+          />
+        );
+      case "charts":
+        return (
+          <ResultsView
+            cases={resultsCases}
+            activeCaseIdx={resultsActiveIdx}
+            setActiveCaseIdx={setResultsActiveIdx}
+            loading={resultsLoading}
+            selectedVarIndices={selectedVarIndices}
+            onToggleVariable={toggleVariable}
+            onClearVariables={clearAllVariables}
+            unitSystem={unitSystem}
+          />
+        );
+      case "energy":
+        return (
+          <EnergyView
+            cases={resultsCases}
+            activeCaseIdx={resultsActiveIdx}
+            setActiveCaseIdx={setResultsActiveIdx}
+            loading={resultsLoading}
+            unitSystem={unitSystem}
+          />
+        );
+      case "comfort":
+        return <ComfortView modelPath={filePath} reloadKey={resultsCases} unitSystem={unitSystem} />;
+      case "results-parametric":
+        return (
+          <ParametricView
+            cases={resultsCases}
+            model={model}
+            unitSystem={unitSystem}
+            loadAndParseCsv={loadAndParseCsv}
+            setCases={setResultsCases}
+          />
+        );
+    }
+  }
 }
 
 export default App;
