@@ -96,7 +96,7 @@ pub(crate) struct UncertaintyArgs {
     #[arg(long)]
     pub seed: Option<u64>,
 
-    /// Refuse a full factorial above this many runs (default 500)
+    /// Refuse a full factorial above this many runs (no limit by default)
     #[arg(long)]
     pub max_runs: Option<usize>,
 

@@ -1700,7 +1700,7 @@
           "type": "string",
           "enum": ["oat", "factorial", "lhs"],
           "default": "oat",
-          "description": "oat: one-at-a-time screening, the base run plus each input at its min and at its max (2n+1 runs). factorial: every combination of min, base and max (3^n runs), refused when that exceeds max_runs. lhs: Latin hypercube sampling (McKay et al. 1979), the base run plus 'samples' sampled runs."
+          "description": "oat: one-at-a-time screening, the base run plus each input at its min and at its max (2n+1 runs). factorial: every combination of min, base and max (3^n runs), refused when that exceeds max_runs if max_runs is set. lhs: Latin hypercube sampling (McKay et al. 1979), the base run plus 'samples' sampled runs."
         },
         "samples": {
           "oneOf": [
@@ -1710,7 +1710,7 @@
           "description": "Number of Latin hypercube samples (lhs mode). Default max(10 x number of inputs, 20). 'unlimited' runs successive Latin hypercube blocks of block_size until stopped with Ctrl-C; finished runs are kept."
         },
         "seed": { "type": "integer", "minimum": 0, "default": 1, "description": "Random seed for lhs mode. The same seed gives the same samples." },
-        "max_runs": { "type": "integer", "minimum": 1, "default": 500, "description": "Largest factorial design allowed. A factorial with more runs is refused before anything is simulated." },
+        "max_runs": { "type": "integer", "minimum": 1, "description": "Optional limit on the size of a factorial design. A factorial with more runs is refused before anything is simulated. No limit when omitted." },
         "block_size": { "type": "integer", "minimum": 1, "default": 20, "description": "Samples per Latin hypercube block when samples is 'unlimited'." },
         "hourly_csv": { "type": "boolean", "default": false, "description": "Also write each run's timestep results CSV into '<stem>_uncertainty/'." }
       }

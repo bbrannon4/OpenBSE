@@ -1032,8 +1032,33 @@ input[type="number"]::-webkit-outer-spin-button {
   word-break: break-all;
 }
 
-.sim-line-err {
+/* Log lines are coloured by log level, not by stream: the engine logs INFO to stderr too */
+.sim-line-info {
+  color: var(--text-primary);
+}
+
+.sim-line-warn {
+  color: var(--yellow);
+}
+
+.sim-line-error {
   color: var(--red);
+}
+
+.sim-line-debug {
+  color: var(--text-muted);
+}
+
+.sim-line-meta {
+  color: var(--text-muted);
+}
+
+.sim-line-level {
+  font-weight: 600;
+}
+
+.sim-level-info {
+  color: var(--accent);
 }
 
 .sim-result {
