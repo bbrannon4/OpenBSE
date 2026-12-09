@@ -19,6 +19,7 @@ import {
   type VertexMoves,
 } from "../lib/geometry-edit";
 import type { Model } from "../lib/yaml-doc";
+import type { UnitSystem } from "../lib/units";
 import { CompassUpdater } from "./ComfortView";
 
 type ColorBy = "type" | "zone" | "boundary";
@@ -63,7 +64,33 @@ const KIND_LABEL: Record<SurfaceKind, string> = {
   shading: "Shading surface",
 };
 
-const SNAP_STEPS = [0, 0.01, 0.05, 0.1, 0.5, 1];
+/** Lengths are stored in metres and shown in the chosen unit system. */
+const FT = 0.3048;
+const IN = 0.0254;
+const LENGTH = {
+  SI: { unit: "m", perMetre: 1, area: "m²", areaPerM2: 1 },
+  IP: { unit: "ft", perMetre: 1 / FT, area: "ft²", areaPerM2: 1 / (FT * FT) },
+} as const;
+/** Drag steps, in metres, with their labels; IP steps are whole inches and feet. */
+const SNAP_STEPS: Record<UnitSystem, { m: number; label: string }[]> = {
+  SI: [
+    { m: 0, label: "Off" },
+    { m: 0.01, label: "1 cm" },
+    { m: 0.05, label: "5 cm" },
+    { m: 0.1, label: "0.1 m" },
+    { m: 0.5, label: "0.5 m" },
+    { m: 1, label: "1 m" },
+  ],
+  IP: [
+    { m: 0, label: "Off" },
+    { m: IN, label: "1 in" },
+    { m: 3 * IN, label: "3 in" },
+    { m: 6 * IN, label: "6 in" },
+    { m: FT, label: "1 ft" },
+    { m: 5 * FT, label: "5 ft" },
+  ],
+};
+const DEFAULT_SNAP: Record<UnitSystem, number> = { SI: 0.1, IP: FT };
 const SELECTED = "#7aa2f7";
 
 /** The parts of the model that geometry edits change, kept for undo. */
@@ -82,10 +109,11 @@ interface GeometryViewProps {
   /** The same model with uncertain inputs at their base values, for drawing. */
   modelAtBase: Model;
   onModelChange: (model: Model) => void;
+  units: UnitSystem;
 }
 
 /** Model › Geometry: a 3D view of the model's surfaces, with tools to move corners and push or pull surfaces. */
-export function GeometryView({ model, modelAtBase, onModelChange }: GeometryViewProps) {
+export function GeometryView({ model, modelAtBase, onModelChange, units }: GeometryViewProps) {
   const theme = useChartTheme();
   const geometry = useMemo(() => modelGeometry(modelAtBase), [modelAtBase]);
   const corners = useMemo(() => buildCorners(geometry.surfaces), [geometry]);
@@ -97,7 +125,8 @@ export function GeometryView({ model, modelAtBase, onModelChange }: GeometryView
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [zoneFilter, setZoneFilter] = useState<string>("");
   const [mode, setMode] = useState<EditMode>("view");
-  const [snap, setSnap] = useState(0.1);
+  const [snapBy, setSnapBy] = useState(DEFAULT_SNAP);
+  const snap = snapBy[units];
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [cornerSel, setCornerSel] = useState<string | null>(null);
   const [hoveredName, setHoveredName] = useState<string | null>(null);
@@ -294,10 +323,10 @@ export function GeometryView({ model, modelAtBase, onModelChange }: GeometryView
         {mode !== "view" && (
           <label title="Drag steps">
             Snap
-            <select value={snap} onChange={(e) => setSnap(Number(e.target.value))}>
-              {SNAP_STEPS.map((s) => (
-                <option key={s} value={s}>
-                  {s === 0 ? "Off" : `${s} m`}
+            <select value={snap} onChange={(e) => setSnapBy({ ...snapBy, [units]: Number(e.target.value) })}>
+              {SNAP_STEPS[units].map((s) => (
+                <option key={s.m} value={s.m}>
+                  {s.label}
                 </option>
               ))}
             </select>
@@ -461,6 +490,7 @@ export function GeometryView({ model, modelAtBase, onModelChange }: GeometryView
             corner={corner}
             surfaces={geometry.surfaces}
             snap={snap}
+            units={units}
             fixedSizes={fixedSizes}
             onMove={(to) => moveCorner(corner, to)}
             onClose={() => setCornerSel(null)}
@@ -471,6 +501,7 @@ export function GeometryView({ model, modelAtBase, onModelChange }: GeometryView
             mode={mode}
             editable={!!faceEditable}
             snap={snap}
+            units={units}
             fixedSizes={fixedSizes}
             onPush={(offset) => pushFace(selectedIndex, offset)}
             onClose={() => setSelectedKey(null)}
@@ -515,20 +546,35 @@ function fixedSizeNotes(model: Model): string[] {
   return notes;
 }
 
-function NumberField({ label, value, step, onCommit }: { label: string; value: number; step: number; onCommit: (v: number) => void }) {
-  // Remounted (by key) when the value changes, so the text starts from the new value
-  const [text, setText] = useState(fmt(value));
+/** A length field: `value` and `onCommit` are in metres, the text is in the chosen units. */
+function NumberField({
+  label,
+  value,
+  step,
+  units,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  step: number;
+  units: UnitSystem;
+  onCommit: (v: number) => void;
+}) {
+  const { unit, perMetre } = LENGTH[units];
+  const shown = fmt(value * perMetre);
+  // Remounted (by key) when the value or units change, so the text starts from the new value
+  const [text, setText] = useState(shown);
   const done = () => {
     const v = Number(text);
-    if (text.trim() !== "" && Number.isFinite(v) && Math.abs(v - value) > 1e-9) onCommit(v);
-    else setText(fmt(value));
+    if (text.trim() !== "" && Number.isFinite(v) && text.trim() !== shown) onCommit(v / perMetre);
+    else setText(shown);
   };
   return (
     <label className="geometry-field">
       <span>{label}</span>
       <input
         type="number"
-        step={step || 0.01}
+        step={(step || 0.01) * perMetre}
         value={text}
         onChange={(e) => setText(e.target.value)}
         onBlur={done}
@@ -536,7 +582,7 @@ function NumberField({ label, value, step, onCommit }: { label: string; value: n
           if (e.key === "Enter") (e.target as HTMLInputElement).blur();
         }}
       />
-      <span className="geometry-unit">m</span>
+      <span className="geometry-unit">{unit}</span>
     </label>
   );
 }
@@ -545,6 +591,7 @@ function CornerPanel({
   corner,
   surfaces,
   snap,
+  units,
   fixedSizes,
   onMove,
   onClose,
@@ -552,6 +599,7 @@ function CornerPanel({
   corner: Corner;
   surfaces: ModelSurface[];
   snap: number;
+  units: UnitSystem;
   fixedSizes: string[];
   onMove: (to: V3) => void;
   onClose: () => void;
@@ -567,9 +615,9 @@ function CornerPanel({
         </button>
       </div>
       <div className="geometry-fields">
-        <NumberField key={`x${p[0]}`} label="x (east)" value={p[0]} step={snap} onCommit={(v) => onMove([v, p[1], p[2]])} />
-        <NumberField key={`y${p[1]}`} label="y (north)" value={p[1]} step={snap} onCommit={(v) => onMove([p[0], v, p[2]])} />
-        <NumberField key={`z${p[2]}`} label="z (up)" value={p[2]} step={snap} onCommit={(v) => onMove([p[0], p[1], v])} />
+        <NumberField key={`x${p[0]}${units}`} label="x (east)" value={p[0]} step={snap} units={units} onCommit={(v) => onMove([v, p[1], p[2]])} />
+        <NumberField key={`y${p[1]}${units}`} label="y (north)" value={p[1]} step={snap} units={units} onCommit={(v) => onMove([p[0], v, p[2]])} />
+        <NumberField key={`z${p[2]}${units}`} label="z (up)" value={p[2]} step={snap} units={units} onCommit={(v) => onMove([p[0], p[1], v])} />
       </div>
       <p className="geometry-info-hint">
         Shared by {names.length} surface{names.length === 1 ? "" : "s"}, which all move with it: {names.join(", ")}.
@@ -584,6 +632,7 @@ function SurfaceInfo({
   mode,
   editable,
   snap,
+  units,
   fixedSizes,
   onPush,
   onClose,
@@ -592,6 +641,7 @@ function SurfaceInfo({
   mode: EditMode;
   editable: boolean;
   snap: number;
+  units: UnitSystem;
   fixedSizes: string[];
   onPush: (offset: number) => void;
   onClose: () => void;
@@ -602,7 +652,7 @@ function SurfaceInfo({
     ...(surface.zone ? ([["Zone", surface.zone]] as [string, string][]) : []),
     ...(surface.construction ? ([["Construction", surface.construction]] as [string, string][]) : []),
     ...(surface.boundary ? ([["Boundary", surface.boundary]] as [string, string][]) : []),
-    ["Area", `${polygonArea(surface.vertices).toFixed(2)} m²`],
+    ["Area", `${(polygonArea(surface.vertices) * LENGTH[units].areaPerM2).toFixed(2)} ${LENGTH[units].area}`],
     ["Vertices", String(surface.vertices.length)],
   ];
   return (
@@ -623,7 +673,8 @@ function SurfaceInfo({
       </dl>
       {flatness > PLANAR_TOLERANCE && (
         <p className="geometry-warning-text">
-          Not flat: a corner is {flatness.toFixed(3)} m off the surface's plane. The engine treats surfaces as flat, so
+          Not flat: a corner is {units === "IP" ? `${(flatness / IN).toFixed(1)} in` : `${(flatness * 100).toFixed(1)} cm`}{" "}
+          off the surface's plane. The engine treats surfaces as flat, so
           move the corners back into one plane.
         </p>
       )}
@@ -631,7 +682,7 @@ function SurfaceInfo({
         (editable ? (
           <>
             <div className="geometry-fields">
-              <PushField step={snap} onPush={onPush} />
+              <PushField step={snap} units={units} onPush={onPush} />
             </div>
             <p className="geometry-info-hint">
               Positive moves the surface outwards, along the direction its outside faces. The surfaces it meets stretch
@@ -651,16 +702,18 @@ function SurfaceInfo({
   );
 }
 
-function PushField({ step, onPush }: { step: number; onPush: (offset: number) => void }) {
+/** The push distance is typed in the chosen units and passed on in metres. */
+function PushField({ step, units, onPush }: { step: number; units: UnitSystem; onPush: (offset: number) => void }) {
+  const { unit, perMetre } = LENGTH[units];
   const [text, setText] = useState("");
-  const v = Number(text);
+  const v = Number(text) / perMetre;
   const ok = text.trim() !== "" && Number.isFinite(v) && v !== 0;
   return (
     <div className="geometry-field">
       <span>Push / pull</span>
       <input
         type="number"
-        step={step || 0.01}
+        step={(step || 0.01) * perMetre}
         placeholder="0"
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -671,7 +724,7 @@ function PushField({ step, onPush }: { step: number; onPush: (offset: number) =>
           }
         }}
       />
-      <span className="geometry-unit">m</span>
+      <span className="geometry-unit">{unit}</span>
       <button
         className="comfort-export"
         disabled={!ok}
