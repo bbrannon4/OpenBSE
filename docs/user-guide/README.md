@@ -1447,7 +1447,20 @@ Beside the results CSV path (`-o`), as for a plain run:
 
 For `lhs` the statistics are over the samples, and the base case is listed separately. For `oat` and `factorial` they describe the design points, which are not probabilities. The Engineering Reference (Simulation framework, Uncertainty and sensitivity analysis) gives the formulas and limitations.
 
-In the Workbench, the **±** button beside any number marks it uncertain, and the **Uncertainty** tab lists the uncertain inputs, runs the analysis and shows its statistics and rankings.
+#### In the Workbench
+
+The **±** button beside any number marks it uncertain. The **Uncertainty** tab lists the uncertain inputs, sets the mode, and runs or stops the analysis. It reads the two result files as runs finish and charts the output chosen in its **Output** menu:
+
+- **Input ranking.** For `oat`, a tornado: each input's output at its min and at its max, about the base value. For `factorial`, the same chart with the mean over every run at the input's min and at its max (the main effect). For `lhs`, the Spearman rank correlation of each input with the output, from −1 to +1.
+- **Histogram** and **cumulative distribution** of the output (`lhs` and `factorial`), with the base value and the 5th, 50th and 95th percentiles marked. The percentiles are computed as the engine computes them, so they match the summary. One-at-a-time runs are not a sample, so they have no distribution.
+- **Input against output**: a scatter of any input against the output, with the base run marked.
+- **Statistics**, and a **Runs** table with every run's inputs and the outputs that are non-zero in some run. Click a column to sort by it. A failed run is flagged, with its reason on hover, and left out of the charts.
+
+A stopped or unfinished analysis is shown with the runs that finished.
+
+![One-at-a-time tornado](images/uncertainty-tornado-oat.png)
+
+![Latin hypercube histogram](images/uncertainty-histogram-lhs.png)
 
 ### Performance Curves
 

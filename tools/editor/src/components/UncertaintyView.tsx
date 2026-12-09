@@ -5,13 +5,22 @@ import { getRememberedWeather } from "../lib/weather-memory";
 import type { Model } from "../lib/yaml-doc";
 import {
   listUncertain,
+  parseUncertaintyRuns,
   parseUncertaintySummary,
   rangeErrors,
   setAtPath,
+  uncertaintyRunsPath,
   uncertaintySummaryPath,
   UNCERTAIN_KEY,
 } from "../lib/uncertain";
-import type { Distribution, UncertainEntry, UncertainSpec, UncertaintySummary } from "../lib/uncertain";
+import type {
+  Distribution,
+  UncertainEntry,
+  UncertainSpec,
+  UncertaintyRuns,
+  UncertaintySummary,
+} from "../lib/uncertain";
+import { UncertaintyResults } from "./UncertaintyResults";
 
 type Mode = "oat" | "factorial" | "lhs";
 
@@ -59,16 +68,15 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
   const [status, setStatus] = useState<RunStatus>("idle");
   const [lastLine, setLastLine] = useState("");
   const [progress, setProgress] = useState("");
-  const [summary, setSummary] = useState<UncertaintySummary | null>(null);
-  const [rankOutput, setRankOutput] = useState("Total Site Energy [kWh]");
+  const [results, setResults] = useState<Results>({ summary: null, runs: null });
 
-  // Bumped when a run finishes, to re-read the summary.
+  // Bumped as runs finish, to re-read the result files.
   const [summaryTick, setSummaryTick] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
-    readSummary(modelPath).then((s) => {
-      if (!cancelled) setSummary(s);
+    readResults(modelPath).then((r) => {
+      if (!cancelled) setResults(r);
     });
     return () => {
       cancelled = true;
@@ -79,7 +87,11 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
     const unOut = listen<{ stream: string; line: string }>("simulation-output", (e) => {
       const line = e.payload.line;
       const m = /Uncertainty run (\d+\/\S+): (.*)$/.exec(line);
-      if (m) setProgress(`Run ${m[1]}: ${m[2]}`);
+      if (m) {
+        setProgress(`Run ${m[1]}: ${m[2]}`);
+        // A run starting means the one before it has been written.
+        setSummaryTick((t) => t + 1);
+      }
       if (/ERROR|WARN|Error/.test(line) || m) setLastLine(line.replace(/^\[[^\]]*\]\s*/, ""));
     });
     const unDone = listen<{ success: boolean }>("simulation-done", (e) => {
@@ -130,8 +142,6 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
 
   const tooMany = mode === "factorial" && plannedRuns !== null && plannedRuns > maxRuns;
   const invalid = entries.some((e) => rangeErrors(e.spec).length > 0);
-  const rankingRows = summary?.ranking?.rows.filter((r) => r[0] === rankOutput) ?? [];
-  const rankOutputs = [...new Set(summary?.ranking?.rows.map((r) => r[0]) ?? [])];
 
   return (
     <div className="uncertainty-view">
@@ -289,78 +299,38 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
 
       <section className="uncertainty-section">
         <h3>Results</h3>
-        {!summary ? (
-          <p className="hint">No analysis results for this model yet.</p>
-        ) : (
-          <>
-            <p className="hint">
-              {summary.meta.map(([k, v]) => `${k}: ${v}`).join(" · ")}
-            </p>
-            {summary.statistics && <ResultTable table={summary.statistics} />}
-            {summary.ranking && (
-              <>
-                <h4>
-                  {summary.ranking.title}{" "}
-                  <select className="field-select" value={rankOutput} onChange={(e) => setRankOutput(e.target.value)}>
-                    {rankOutputs.map((o) => (
-                      <option key={o} value={o}>
-                        {o}
-                      </option>
-                    ))}
-                  </select>
-                </h4>
-                <ResultTable table={{ ...summary.ranking, header: summary.ranking.header.slice(1), rows: rankingRows.map((r) => r.slice(1)) }} />
-              </>
-            )}
-          </>
-        )}
+        <UncertaintyResults summary={results.summary} runs={results.runs} />
       </section>
     </div>
   );
 }
 
-/** The model's analysis summary, or null when there is none yet. */
-async function readSummary(modelPath: string | null): Promise<UncertaintySummary | null> {
-  if (!modelPath) return null;
-  try {
-    const text = await invoke<string>("read_yaml_file", { path: uncertaintySummaryPath(modelPath) });
-    return parseUncertaintySummary(text);
-  } catch {
-    return null;
+interface Results {
+  summary: UncertaintySummary | null;
+  runs: UncertaintyRuns | null;
+}
+
+/** The model's analysis summary and run table; null for a file that isn't there yet. */
+async function readResults(modelPath: string | null): Promise<Results> {
+  if (!modelPath) return { summary: null, runs: null };
+  // A file that doesn't start as the engine writes it is treated as missing.
+  const read = (path: string, start: string) =>
+    invoke<string>("read_yaml_file", { path })
+      .then((t) => (t.startsWith(start) ? t : null))
+      .catch(() => null);
+  const [summaryText, runsText] = await Promise.all([
+    read(uncertaintySummaryPath(modelPath), "Uncertainty Analysis Summary"),
+    read(uncertaintyRunsPath(modelPath), "run,case,status"),
+  ]);
+  const summary = summaryText !== null ? parseUncertaintySummary(summaryText) : null;
+  // Use the summary's input count when it describes the same analysis as the
+  // run table; otherwise the inputs are the columns before the first kWh/h one.
+  let runs: UncertaintyRuns | null = null;
+  if (runsText !== null) {
+    const labels = summary?.inputs?.rows.map((r) => r[0]);
+    const byCount = labels && parseUncertaintyRuns(runsText, labels.length);
+    const matches = labels && byCount && byCount.inputNames.join("\n") === labels.join("\n");
+    runs = matches && byCount ? byCount : parseUncertaintyRuns(runsText);
   }
-}
-
-function fmt(cell: string): string {
-  const v = Number(cell);
-  if (cell === "" || !Number.isFinite(v)) return cell;
-  return Math.abs(v) >= 100 ? v.toFixed(1) : Number(v.toPrecision(4)).toString();
-}
-
-function ResultTable({ table }: { table: { header: string[]; rows: string[][] } }) {
-  // Right-align the columns that hold numbers.
-  const numeric = table.header.map((_, j) => table.rows.some((r) => r[j] !== "" && Number.isFinite(Number(r[j]))));
-  return (
-    <table className="uncertainty-table uncertainty-results">
-      <thead>
-        <tr>
-          {table.header.map((h, j) => (
-            <th key={h} className={numeric[j] ? "num" : ""}>
-              {h}
-            </th>
-          ))}
-        </tr>
-      </thead>
-      <tbody>
-        {table.rows.map((r, i) => (
-          <tr key={i}>
-            {r.map((c, j) => (
-              <td key={j} className={numeric[j] ? "num" : ""}>
-                {numeric[j] ? fmt(c) : c}
-              </td>
-            ))}
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
+  return { summary, runs };
 }
