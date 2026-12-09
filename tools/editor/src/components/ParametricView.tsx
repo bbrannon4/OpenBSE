@@ -56,8 +56,10 @@ export function ParametricView({
   setCases,
 }: ParametricViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>("summary");
-  const [selectedVariable, setSelectedVariable] = useState<string | null>(null);
-  const [selectedRuns, setSelectedRuns] = useState<Set<number>>(new Set());
+  const [pickedVariable, setPickedVariable] = useState<string | null>(null);
+  // Runs are selected unless the user unticks them; keyed by run name so the
+  // choice survives `group` being recomputed as each CSV finishes loading.
+  const [deselectedRuns, setDeselectedRuns] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(false);
 
   const group = useMemo(
@@ -65,12 +67,13 @@ export function ParametricView({
     [cases, model]
   );
 
-  // Auto-select all runs initially
-  useEffect(() => {
-    if (group) {
-      setSelectedRuns(new Set(group.runs.map((_, i) => i)));
-    }
-  }, [group]);
+  const selectedRuns = useMemo(() => {
+    const selected = new Set<number>();
+    group?.runs.forEach((run, i) => {
+      if (!deselectedRuns.has(run.name)) selected.add(i);
+    });
+    return selected;
+  }, [group, deselectedRuns]);
 
   // Load all unloaded parametric CSVs
   useEffect(() => {
@@ -105,25 +108,14 @@ export function ParametricView({
     return getCommonVariables(group.runs, cases);
   }, [group, cases]);
 
-  // Auto-select first variable
-  useEffect(() => {
-    if (!selectedVariable && commonVars.length > 0) {
-      // Try to find a zone temperature or energy variable
-      const preferred = commonVars.find(
-        (v) => v.variable === "zone_temp" || v.variable === "zone_temperature"
-      );
-      const key = preferred ?? commonVars[0];
-      setSelectedVariable(
-        key.component ? `${key.component}:${key.variable}` : key.variable
-      );
-    }
-  }, [commonVars, selectedVariable]);
+  // Until the user picks one, show a zone temperature (or the first common variable)
+  const selectedVariable = pickedVariable ?? defaultVariable(commonVars);
 
-  const toggleRun = useCallback((runIdx: number) => {
-    setSelectedRuns((prev) => {
+  const toggleRun = useCallback((runName: string) => {
+    setDeselectedRuns((prev) => {
       const next = new Set(prev);
-      if (next.has(runIdx)) next.delete(runIdx);
-      else next.add(runIdx);
+      if (next.has(runName)) next.delete(runName);
+      else next.add(runName);
       return next;
     });
   }, []);
@@ -191,7 +183,7 @@ export function ParametricView({
                 <input
                   type="checkbox"
                   checked={selectedRuns.has(i)}
-                  onChange={() => toggleRun(i)}
+                  onChange={() => toggleRun(run.name)}
                 />
                 <span
                   className="parametric-run-color"
@@ -213,7 +205,7 @@ export function ParametricView({
                 <VariableGroupedList
                   variables={commonVars}
                   selectedVariable={selectedVariable}
-                  onSelect={setSelectedVariable}
+                  onSelect={setPickedVariable}
                   unitSystem={unitSystem}
                 />
               )}
@@ -257,6 +249,16 @@ export function ParametricView({
       </div>
     </div>
   );
+}
+
+/** The variable shown before the user picks one: a zone temperature if there is one. */
+function defaultVariable(commonVars: CsvVariable[]): string | null {
+  if (commonVars.length === 0) return null;
+  const preferred = commonVars.find(
+    (v) => v.variable === "zone_temp" || v.variable === "zone_temperature"
+  );
+  const key = preferred ?? commonVars[0];
+  return key.component ? `${key.component}:${key.variable}` : key.variable;
 }
 
 /** Variable list grouped by component */
