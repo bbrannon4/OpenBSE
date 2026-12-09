@@ -29,6 +29,17 @@ const MODE_HELP: Record<Mode, string> = {
   lhs: "Latin hypercube sampling: N runs spread evenly over every input's range. Statistics and Spearman rankings.",
 };
 
+/** The newest warning, error or progress line, without its log prefix. */
+function lastNotableLine(lines: SimulationRun["lines"]): string {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].line;
+    if (/ERROR|WARN|Error|Uncertainty run /.test(line) || lines[i].stream === "stderr") {
+      return line.replace(/^\[[^\]]*\]\s*/, "");
+    }
+  }
+  return "";
+}
+
 /** Run › Uncertainty: the uncertain inputs, the analysis settings and Run Analysis. Results › Uncertainty shows the results. */
 export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenResults }: UncertaintyViewProps) {
   const entries = useMemo(() => listUncertain(model), [model]);
@@ -50,16 +61,7 @@ export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenRe
   const ours = sim.kind === "uncertainty";
   const status = ours ? sim.status : "idle";
   // The newest warning, error or progress line of the analysis
-  const lastLine = useMemo(() => {
-    if (!ours) return "";
-    for (let i = sim.lines.length - 1; i >= 0; i--) {
-      const line = sim.lines[i].line;
-      if (/ERROR|WARN|Error|Uncertainty run /.test(line) || sim.lines[i].stream === "stderr") {
-        return line.replace(/^\[[^\]]*\]\s*/, "");
-      }
-    }
-    return "";
-  }, [ours, sim.lines]);
+  const lastLine = useMemo(() => (ours ? lastNotableLine(sim.lines) : ""), [ours, sim.lines]);
 
   const setSettings = (patch: Partial<Settings>) => {
     const next: Record<string, unknown> = { ...settings, ...patch };
