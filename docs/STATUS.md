@@ -80,7 +80,9 @@ Last updated: 2026-10-25
 - CLI `-w` flag for weather file (overrides YAML `weather_files`)
 
 ### Editor (Desktop Workbench)
-- **Energy End-Use Dashboard** — ⚡ Energy tab with monthly stacked bar chart and annual summary table of electricity/gas/district end uses; zone-level unmet hours breakdown. Auto-detects site-level `*_kwh` columns from loaded CSV.
+- **Stage navigation** — three header buttons, Model, Run and Results, each with its own pages: Model (Inputs, Geometry, HVAC Network), Run (Simulation, Parametric Runs, Uncertainty), Results (Time Series, Energy, Comfort, Parametric, Uncertainty). The run bar (weather file, status, log, Run and Stop) is on every page, and a run that finishes on any page opens its results.
+- **Geometry viewer** — Model › Geometry draws every surface and shading surface that has vertices in 3D, coloured by surface type, zone or boundary condition, with zone and surface-type filters and a details panel for the clicked surface. It is read-only.
+- **Energy End-Use Dashboard** — Results › Energy with monthly stacked bar chart and annual summary table of electricity/gas/district end uses; zone-level unmet hours breakdown. Auto-detects site-level `*_kwh` columns from loaded CSV.
 - **HVAC Network expanded** — Network view renders `evap_cooler`, `vrf_outdoor_unit`, `vrf_indoor_unit`, `radiant_panel` (air-side) and `thermal_storage`, `gshp` (plant-side); `dual_duct_box` labeled correctly. All new types have distinct colors and SVG icons.
 - **View Report** — Results toolbar button opens `*_summary.html` in the default browser; shows inline message if no report is found.
 
