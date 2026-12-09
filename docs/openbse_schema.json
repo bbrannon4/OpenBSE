@@ -1864,7 +1864,7 @@
         "density": { "type": "number", "exclusiveMinimum": 0, "description": "Density [kg/m3]. Required unless thermal_resistance is set." },
         "specific_heat": { "type": "number", "exclusiveMinimum": 0, "description": "Specific heat [J/(kg*K)]. Required unless thermal_resistance is set." },
         "solar_absorptance": { "type": "number", "default": 0.7, "minimum": 0, "maximum": 1 },
-        "thermal_absorptance": { "type": "number", "default": 0.9, "minimum": 0, "maximum": 1, "description": "Hemispherical emissivity for longwave radiation exchange. For layered constructions, the outside material value is used for exterior LW radiation and the inside material value for interior LW radiation." },
+        "thermal_absorptance": { "type": "number", "default": 0.9, "exclusiveMinimum": 0, "maximum": 1, "description": "Hemispherical emissivity for longwave radiation exchange. For layered constructions, the outside material value is used for exterior LW radiation and the inside material value for interior LW radiation." },
         "visible_absorptance": { "type": "number", "default": 0.7, "minimum": 0, "maximum": 1 },
         "roughness": { "$ref": "#/$defs/Roughness" },
         "thermal_resistance": { "type": "number", "exclusiveMinimum": 0, "description": "Thermal resistance [m2*K/W] for a no-mass material (EnergyPlus Material:NoMass). Zero thermal mass; only resistance matters." },
@@ -2158,14 +2158,14 @@
       "description": "Simplified construction using overall U-factor and lumped thermal capacity.",
       "properties": {
         "name": { "type": "string" },
-        "u_factor": { "type": "number", "description": "Overall U-factor [W/(m2*K)]." },
-                "thermal_capacity": { "type": "number", "default": 50000.0, "description": "Areal thermal capacity [J/(m2*K)]." },
+        "u_factor": { "type": "number", "exclusiveMinimum": 0, "description": "Overall U-factor [W/(m2*K)]." },
+                "thermal_capacity": { "type": "number", "default": 50000.0, "minimum": 0, "description": "Areal thermal capacity [J/(m2*K)]." },
         "solar_absorptance": { "type": "number", "default": 0.7, "minimum": 0, "maximum": 1 },
-        "thermal_absorptance": { "type": "number", "default": 0.9, "minimum": 0, "maximum": 1 },
+        "thermal_absorptance": { "type": "number", "default": 0.9, "exclusiveMinimum": 0, "maximum": 1 },
         "roughness": { "$ref": "#/$defs/Roughness" },
         "mass_outside": { "type": "boolean", "default": false, "description": "Place the thermal mass layer outside the insulation (e.g. ASHRAE 140 Case 900 exterior concrete block). Default: mass on the inside." },
-        "mass_conductivity": { "type": "number", "description": "Mass layer thermal conductivity [W/(m*K)] (default 1.0; CMU 0.51, poured concrete 1.4). Heavyweight constructions (thermal_capacity >= 30 kJ/m2K) only." },
-        "mass_density": { "type": "number", "description": "Mass layer density [kg/m3] (default 2000; CMU 1400, poured concrete 2300). Heavyweight constructions only." }
+        "mass_conductivity": { "type": "number", "exclusiveMinimum": 0, "description": "Mass layer thermal conductivity [W/(m*K)] (default 1.0; CMU 0.51, poured concrete 1.4). Heavyweight constructions (thermal_capacity >= 30 kJ/m2K) only." },
+        "mass_density": { "type": "number", "exclusiveMinimum": 0, "description": "Mass layer density [kg/m3] (default 2000; CMU 1400, poured concrete 2300). Heavyweight constructions only." }
       }
     },
 

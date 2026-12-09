@@ -6070,6 +6070,13 @@ fn validate_materials(model: &ModelInput, result: &mut ValidationResult) {
         model.materials.iter().map(|m| m.name.as_str()).collect();
 
     for m in &model.materials {
+        for p in absorptance_problems(
+            m.solar_absorptance,
+            m.thermal_absorptance,
+            Some(m.visible_absorptance),
+        ) {
+            result.severe(format!("Material '{}': {p}", m.name));
+        }
         match m.thermal_resistance {
             Some(r) if r <= 0.0 => result.severe(format!(
                 "Material '{}': thermal_resistance must be positive (got {})",
@@ -6132,6 +6139,157 @@ fn validate_materials(model: &ModelInput, result: &mut ValidationResult) {
              simulation and every surface uses CTF conduction (#64). Materials: {}",
             with_hamt_data.join(", ")
         ));
+    }
+}
+
+/// Out-of-range surface absorptances, as E+ `Material` limits them: solar and
+/// visible in [0, 1], thermal (long-wave) above 0 and at most 1. (E+ caps the
+/// thermal absorptance at 0.99999; 1 is accepted here as a black surface.)
+fn absorptance_problems(solar: f64, thermal: f64, visible: Option<f64>) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !(0.0..=1.0).contains(&solar) {
+        problems.push(format!("solar_absorptance {solar} must lie in [0, 1]"));
+    }
+    if !(thermal > 0.0 && thermal <= 1.0) {
+        problems.push(format!("thermal_absorptance {thermal} must lie in (0, 1]"));
+    }
+    if let Some(v) = visible.filter(|v| !(0.0..=1.0).contains(v)) {
+        problems.push(format!("visible_absorptance {v} must lie in [0, 1]"));
+    }
+    problems
+}
+
+/// A simple construction's U-factor is its conductance, so it must be
+/// positive: zero or a negative value would make the wall an infinite
+/// insulator or a heat pump. E+ `Material:NoMass` likewise needs a resistance
+/// of at least 0.001 m²·K/W.
+fn validate_simple_constructions(model: &ModelInput, result: &mut ValidationResult) {
+    for c in &model.simple_constructions {
+        let at = format!("Simple construction '{}'", c.name);
+        if !(c.u_factor > 0.0 && c.u_factor.is_finite()) {
+            result.severe(format!(
+                "{at}: u_factor {} must be positive [W/(m²·K)]",
+                c.u_factor
+            ));
+        }
+        if !(c.thermal_capacity >= 0.0 && c.thermal_capacity.is_finite()) {
+            result.severe(format!(
+                "{at}: thermal_capacity {} must not be negative [J/(m²·K)]",
+                c.thermal_capacity
+            ));
+        }
+        for p in absorptance_problems(c.solar_absorptance, c.thermal_absorptance, None) {
+            result.severe(format!("{at}: {p}"));
+        }
+        for (field, value) in [
+            ("mass_conductivity", c.mass_conductivity),
+            ("mass_density", c.mass_density),
+        ] {
+            if let Some(v) = value.filter(|v| v.is_nan() || *v <= 0.0) {
+                result.severe(format!("{at}: {field} {v} must be positive"));
+            }
+        }
+    }
+}
+
+/// EnergyPlus stops a run when a zone's heating setpoint is above its cooling
+/// setpoint (`DualSetPointWithDeadBand`, ZoneTempPredictorCorrector); equal
+/// setpoints, with no deadband, are allowed. Constant setpoints are checked
+/// here; setpoints from named schedules are checked as the run reads them.
+fn validate_setpoint_order(model: &ModelInput, result: &mut ValidationResult) {
+    fn pair(result: &mut ValidationResult, at: &str, heat: f64, cool: f64) {
+        if heat > cool {
+            result.severe(format!(
+                "{at}: heating setpoint {heat} °C is above the cooling setpoint {cool} °C"
+            ));
+        }
+    }
+    fn entries(
+        result: &mut ValidationResult,
+        at: &str,
+        entries: &[openbse_envelope::zone::ThermostatScheduleEntry],
+    ) {
+        for (i, e) in entries.iter().enumerate() {
+            let at = format!(
+                "{at}: thermostat_schedule entry {} (hours {}-{})",
+                i + 1,
+                e.start_hour,
+                e.end_hour
+            );
+            pair(result, &at, e.heating_setpoint, e.cooling_setpoint);
+            // A ramp between two valid ends stays valid, so the ends suffice.
+            if e.heating_setpoint_end.is_some() || e.cooling_setpoint_end.is_some() {
+                pair(
+                    result,
+                    &format!("{at}, at its end"),
+                    e.heating_setpoint_end.unwrap_or(e.heating_setpoint),
+                    e.cooling_setpoint_end.unwrap_or(e.cooling_setpoint),
+                );
+            }
+        }
+    }
+
+    for t in &model.thermostats {
+        let at = format!("Thermostat '{}'", t.name);
+        // A setpoint schedule replaces its constant, so the pair is checked
+        // only when neither side is scheduled.
+        if t.heating_setpoint_schedule.is_none() && t.cooling_setpoint_schedule.is_none() {
+            pair(result, &at, t.heating_setpoint, t.cooling_setpoint);
+        }
+        pair(
+            result,
+            &format!("{at} (unoccupied)"),
+            t.unoccupied_heating_setpoint,
+            t.unoccupied_cooling_setpoint,
+        );
+        entries(result, &at, &t.thermostat_schedule);
+        if t.design_day_heating_setpoints.is_some() || t.design_day_cooling_setpoints.is_some() {
+            let hourly = |v: &Option<Vec<f64>>, i: usize, base: f64| {
+                v.as_ref().and_then(|v| v.get(i).copied()).unwrap_or(base)
+            };
+            for i in 0..24 {
+                let heat = hourly(&t.design_day_heating_setpoints, i, t.heating_setpoint);
+                let cool = hourly(&t.design_day_cooling_setpoints, i, t.cooling_setpoint);
+                if heat > cool {
+                    pair(
+                        result,
+                        &format!("{at} design day, hour {}", i + 1),
+                        heat,
+                        cool,
+                    );
+                    break;
+                }
+            }
+        }
+    }
+    for il in &model.ideal_loads {
+        let at = format!("Ideal loads '{}'", il.name);
+        pair(result, &at, il.heating_setpoint, il.cooling_setpoint);
+        entries(result, &at, &il.thermostat_schedule);
+    }
+    for z in &model.zones {
+        let at = format!("Zone '{}'", z.name);
+        if let Some(il) = &z.ideal_loads {
+            pair(
+                result,
+                &format!("{at} ideal loads"),
+                il.heating_setpoint,
+                il.cooling_setpoint,
+            );
+        }
+        entries(result, &at, &z.thermostat_schedule);
+        if let Some(r) = z
+            .natural_ventilation
+            .as_ref()
+            .and_then(|nv| nv.setpoint_reset.as_ref())
+        {
+            pair(
+                result,
+                &format!("{at} natural ventilation setpoint_reset"),
+                r.heating_setpoint,
+                r.cooling_setpoint,
+            );
+        }
     }
 }
 
@@ -6637,6 +6795,8 @@ pub fn validate_model(model: &ModelInput) -> ValidationResult {
     validate_scheduled_ventilation(model, &mut result);
     validate_duct_ambients(model, &mut result);
     validate_window_constructions(model, &mut result);
+    validate_simple_constructions(model, &mut result);
+    validate_setpoint_order(model, &mut result);
     validate_cosim(model, &mut result);
     validate_curve_names(model, &mut result);
 
@@ -7225,6 +7385,89 @@ air_loops:
         assert_eq!(result.error_count(), 0);
         let result = material_diagnostics("materials:\n- {name: m, thermal_resistance: 0.0}\n");
         assert_eq!(result.error_count(), 1);
+    }
+
+    #[test]
+    fn material_absorptances_must_lie_in_range() {
+        let base = "materials:\n- {name: m, conductivity: 1.0, density: 2000, specific_heat: 900";
+        let errors =
+            |extra: &str| material_diagnostics(&format!("{base}{extra}}}\n")).error_count();
+        assert_eq!(errors(""), 0);
+        assert_eq!(errors(", solar_absorptance: 1.2"), 1);
+        assert_eq!(errors(", thermal_absorptance: 0.0"), 1);
+        assert_eq!(errors(", visible_absorptance: -0.1"), 1);
+    }
+
+    fn simple_construction_errors(fields: &str) -> Vec<String> {
+        let model = parse_model_yaml(&format!(
+            "simulation: {{}}\nweather_files: []\nsimple_constructions:\n- {{name: w{fields}}}\n"
+        ))
+        .unwrap();
+        let mut result = ValidationResult::new();
+        validate_simple_constructions(&model, &mut result);
+        result.diagnostics.into_iter().map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn simple_construction_needs_positive_u_factor() {
+        assert!(simple_construction_errors(", u_factor: 0.5, thermal_capacity: 1000").is_empty());
+        for u in ["-0.5", "0.0", ".nan", ".inf"] {
+            let errors = simple_construction_errors(&format!(", u_factor: {u}"));
+            assert_eq!(errors.len(), 1, "u_factor {u}: {errors:?}");
+            assert!(errors[0].contains("u_factor"));
+        }
+        let errors = simple_construction_errors(
+            ", u_factor: 0.5, thermal_capacity: -1, solar_absorptance: 1.5, mass_density: 0",
+        );
+        assert_eq!(errors.len(), 3, "{errors:?}");
+    }
+
+    fn setpoint_errors(yaml: &str) -> Vec<String> {
+        let model =
+            parse_model_yaml(&format!("simulation: {{}}\nweather_files: []\n{yaml}")).unwrap();
+        let mut result = ValidationResult::new();
+        validate_setpoint_order(&model, &mut result);
+        result.diagnostics.into_iter().map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn heating_setpoint_above_cooling_is_an_error() {
+        let tstat = |fields: &str| {
+            setpoint_errors(&format!(
+                "thermostats:\n- {{name: t, zones: [z]{fields}}}\n"
+            ))
+        };
+        assert!(tstat("").is_empty());
+        // Equal setpoints (no deadband) are allowed, as in EnergyPlus.
+        assert!(tstat(", heating_setpoint: 22, cooling_setpoint: 22").is_empty());
+        let errors = tstat(", heating_setpoint: 25, cooling_setpoint: 24");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("Thermostat 't'") && errors[0].contains("above"));
+        assert_eq!(tstat(", unoccupied_heating_setpoint: 30").len(), 1);
+        // A scheduled side replaces the constant, so the constants aren't compared.
+        assert!(tstat(
+            ", heating_setpoint: 25, cooling_setpoint: 24, heating_setpoint_schedule: s"
+        )
+        .is_empty());
+        let errors = tstat(
+            ", thermostat_schedule: [{start_hour: 1, end_hour: 6, heating_setpoint: 15, \
+             cooling_setpoint: 30, heating_setpoint_end: 31}]",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("at its end"));
+        let mut dd = vec!["21"; 24];
+        dd[7] = "26";
+        let errors = tstat(&format!(
+            ", design_day_heating_setpoints: [{}]",
+            dd.join(", ")
+        ));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("hour 8"));
+
+        let errors = setpoint_errors(
+            "ideal_loads:\n- {name: il, zones: [z], heating_setpoint: 28, cooling_setpoint: 27}\n",
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
     }
 
     fn schedule_diagnostics(extra: &str) -> ValidationResult {

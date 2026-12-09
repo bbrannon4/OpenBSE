@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Parametric overrides** (`Component.field`) reach any numeric field of any named object, or a top-level settings section (`simulation.timesteps_per_hour`), including fields not written in the model. A misspelt field, a missing component or an ambiguous name is an error instead of being ignored.
 
 ### Fixed
+- A simple construction with a zero, negative or non-finite `u_factor` ran and modelled the wall as a perfect insulator or a heat source; validation now rejects it. Validation also rejects a negative `thermal_capacity`, non-positive `mass_conductivity`/`mass_density`, and surface absorptances outside the E+ `Material` limits (solar and visible in [0, 1], thermal in (0, 1]) on simple constructions and materials.
+- A heating setpoint above the cooling setpoint ran without a message. It is now an error, as in EnergyPlus (`DualSetPointWithDeadBand`): validation checks constant setpoints (thermostats, including unoccupied, `thermostat_schedule` entries and their ramp ends, design-day setpoints; ideal loads; natural-ventilation setpoint resets), and the run stops with a severe error at the first timestep where scheduled setpoints cross. Equal setpoints (no deadband) remain allowed.
 - Editor: switching away from the Edit tab during a run lost its log, and the finished run's results were not loaded.
 - Parametric runs wrote each run's results twice (`<run>.csv` and `<stem>_<run>_results.csv`) and kept every run's timestep results in memory until the end. Each run now writes `<stem>_<run>_results.csv` once and frees its results.
 

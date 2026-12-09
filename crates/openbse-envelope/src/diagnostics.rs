@@ -101,6 +101,16 @@ impl HoldEvent {
     }
 }
 
+/// The error that stops a run whose heating setpoint is above its cooling
+/// setpoint at `now`.
+pub fn crossed_setpoints_message(zone: &str, heat: f64, cool: f64, now: StepTime) -> String {
+    format!(
+        "Zone '{zone}': heating setpoint {heat:.2} °C is above the cooling setpoint \
+         {cool:.2} °C at {now}; check the setpoint schedules (EnergyPlus stops with the \
+         same error)"
+    )
+}
+
 /// Envelope numerical-safety events since the last [`Self::take`].
 #[derive(Debug, Clone, Default)]
 pub struct EnvelopeDiagnostics {
@@ -149,6 +159,15 @@ impl EnvelopeDiagnostics {
                  beyond {SURFACE_TEMP_FATAL_FACTOR} × the {SURFACE_TEMP_LIMIT} °C surface \
                  temperature limit; the heat balance has diverged"
             ));
+        }
+    }
+
+    /// Stop the run if a zone's heating setpoint is above its cooling setpoint,
+    /// as EnergyPlus does (`DualSetPointWithDeadBand`). Constant setpoints are
+    /// validated before the run; this catches crossing setpoint schedules.
+    pub fn setpoints_crossed(&mut self, zone: &str, heat: f64, cool: f64) {
+        if self.fatal.is_none() && heat > cool {
+            self.fatal = Some(crossed_setpoints_message(zone, heat, cool, self.now));
         }
     }
 
@@ -262,5 +281,14 @@ mod tests {
         assert_eq!(d.now, at(1, 4));
         assert_eq!(taken.nan_holds.len(), 1);
         assert_eq!(at(24, 4).to_string(), "07/21 24:00");
+    }
+
+    #[test]
+    fn crossed_setpoints_are_fatal() {
+        let mut d = EnvelopeDiagnostics::default();
+        d.setpoints_crossed("Z", 22.0, 22.0);
+        assert!(d.fatal.is_none());
+        d.setpoints_crossed("Z", 25.0, 24.0);
+        assert!(d.fatal.as_deref().unwrap().contains("Zone 'Z'"));
     }
 }

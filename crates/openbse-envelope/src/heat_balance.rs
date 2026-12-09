@@ -4313,6 +4313,8 @@ impl EnvelopeSolver for BuildingEnvelope {
                         schedule_dow,
                         schedule_manager,
                     );
+                    self.diagnostics
+                        .setpoints_crossed(&zone.input.name, heat_sp, cool_sp);
 
                     // Step 2b: Natural ventilation setpoint reset.
                     //
