@@ -6732,6 +6732,18 @@ fn validate_interzone_surfaces(model: &ModelInput, result: &mut ValidationResult
 pub fn validate_model(model: &ModelInput) -> ValidationResult {
     let mut result = ValidationResult::new();
 
+    // EnergyPlus `Timestep` (IDD: 1 to 60, "Must be evenly divisible into 60";
+    // SimulationManager.cc GetProjectData). E+ snaps a bad value to 4 or to the
+    // nearest divisor with a warning; we refuse it instead of running a model
+    // other than the one written. 0 would give dt = 3600/0 and a run of no steps.
+    let tph = model.simulation.timesteps_per_hour;
+    if tph == 0 || 60 % tph != 0 {
+        result.severe(format!(
+            "simulation.timesteps_per_hour = {tph}: must divide evenly into 60 \
+             (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60), as EnergyPlus Timestep requires"
+        ));
+    }
+
     if let Some(dst) = &model.simulation.daylight_saving_time {
         for (field, text) in [("start", &dst.start), ("end", &dst.end)] {
             if let Err(e) = openbse_envelope::DstDate::parse(text) {
@@ -8107,6 +8119,26 @@ air_loops:
             "{}",
             validation.to_err_file()
         );
+    }
+
+    #[test]
+    fn timesteps_per_hour_must_divide_60() {
+        for (tph, ok) in [(0, false), (7, false), (61, false), (120, false), (1, true)] {
+            let yaml =
+                format!("weather_files: [w.epw]\nsimulation:\n  timesteps_per_hour: {tph}\n");
+            let errors = validate_model(&parse_model_yaml(&yaml).unwrap()).to_err_file();
+            assert_eq!(
+                !errors.contains("timesteps_per_hour"),
+                ok,
+                "{tph}: {errors}"
+            );
+        }
+        for tph in [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60] {
+            let yaml =
+                format!("weather_files: [w.epw]\nsimulation:\n  timesteps_per_hour: {tph}\n");
+            let errors = validate_model(&parse_model_yaml(&yaml).unwrap()).to_err_file();
+            assert!(!errors.contains("timesteps_per_hour"), "{tph}: {errors}");
+        }
     }
 
     #[test]
