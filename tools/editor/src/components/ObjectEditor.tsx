@@ -12,6 +12,8 @@ import {
   extractUnit,
 } from "../lib/validation";
 import type { ValidationError } from "../lib/validation";
+import { baseValue, isUncertain, makeUncertain, rangeErrors, UNCERTAIN_KEY } from "../lib/uncertain";
+import type { Distribution, UncertainValue } from "../lib/uncertain";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Obj = Record<string, any>;
@@ -475,7 +477,10 @@ interface FieldEditorProps {
 
 function FieldEditor({ field, value, model, onChange, nameErrors }: FieldEditorProps & { nameErrors?: ValidationError[] }) {
   const errors = [
-    ...validateField(field, value),
+    ...validateField(field, baseValue(value)),
+    ...(isUncertain(value)
+      ? rangeErrors(value[UNCERTAIN_KEY]).map((message): ValidationError => ({ message, severity: "error" }))
+      : []),
     ...(nameErrors || []),
   ];
 
@@ -512,6 +517,11 @@ function FieldInput({ field, value, model, onChange }: FieldEditorProps) {
   // const field
   if (field.constValue !== undefined) {
     return <span className="const-value">{String(field.constValue)}</span>;
+  }
+
+  // An uncertain number: base value plus its range
+  if (isUncertain(value)) {
+    return <UncertainRangeInput value={value} onChange={onChange} field={field} model={model} />;
   }
 
   // AutosizeOrNumber
@@ -621,6 +631,7 @@ function FieldInput({ field, value, model, onChange }: FieldEditorProps) {
           }}
         />
         {unit && <span className="field-unit">{unit}</span>}
+        <MakeUncertainButton value={value} field={field} onChange={onChange} />
       </div>
     );
   }
@@ -870,8 +881,83 @@ function AutosizeOrNumberInput({ value, onChange, field }: FieldEditorProps) {
             }}
           />
           {unit && <span className="field-unit">{unit}</span>}
+          <MakeUncertainButton value={value} field={field} onChange={onChange} />
         </div>
       )}
+    </div>
+  );
+}
+
+// ===== Uncertain ranges =====
+
+/** "±" marks a number uncertain (for `openbse uncertainty`), starting at ±10 %. */
+function MakeUncertainButton({ value, field, onChange }: Pick<FieldEditorProps, "value" | "field" | "onChange">) {
+  if (typeof value !== "number") return null;
+  return (
+    <button
+      type="button"
+      className="btn-uncertain"
+      title="Mark uncertain: give a min and max for uncertainty analysis. The value stays the base case."
+      onClick={() => {
+        const u = makeUncertain(value);
+        if (field.type === "integer") {
+          const spec = u[UNCERTAIN_KEY];
+          u[UNCERTAIN_KEY] = { ...spec, min: Math.floor(spec.min), max: Math.ceil(spec.max), integer: true };
+        }
+        onChange(u);
+      }}
+    >
+      ±
+    </button>
+  );
+}
+
+/** Base value, min, max and distribution of an uncertain number. */
+function UncertainRangeInput({ value, onChange, field }: FieldEditorProps & { value: UncertainValue }) {
+  const spec = value[UNCERTAIN_KEY];
+  const unit = extractUnit(field.description);
+  const set = (patch: Partial<typeof spec>) => {
+    const next = { ...spec, ...patch };
+    for (const k of Object.keys(next) as (keyof typeof next)[]) {
+      if (next[k] === undefined) delete next[k];
+    }
+    onChange({ [UNCERTAIN_KEY]: next });
+  };
+  const num = (label: string, key: "value" | "min" | "max", title: string) => (
+    <label className="uncertain-part" title={title}>
+      <span>{label}</span>
+      <input
+        type="number"
+        className="field-number"
+        step="any"
+        value={Number.isFinite(spec[key]) ? String(spec[key]) : ""}
+        onChange={(e) => set({ [key]: e.target.value === "" ? NaN : parseFloat(e.target.value) })}
+      />
+    </label>
+  );
+  return (
+    <div className="uncertain-input">
+      {num("base", "value", "The value a plain run uses")}
+      {num("min", "min", "Lowest value the analysis tries")}
+      {num("max", "max", "Highest value the analysis tries")}
+      {unit && <span className="field-unit">{unit}</span>}
+      <select
+        className="field-select uncertain-dist"
+        title="Sampling distribution (Latin hypercube mode)"
+        value={spec.distribution ?? "uniform"}
+        onChange={(e) => set({ distribution: e.target.value === "uniform" ? undefined : (e.target.value as Distribution) })}
+      >
+        <option value="uniform">uniform</option>
+        <option value="triangular">triangular</option>
+      </select>
+      <button
+        type="button"
+        className="btn-uncertain active"
+        title="Remove the range and keep the base value"
+        onClick={() => onChange(Number.isFinite(spec.value) ? spec.value : undefined)}
+      >
+        ×
+      </button>
     </div>
   );
 }

@@ -4025,6 +4025,45 @@ impl SummaryReport {
     }
 }
 
+impl SummaryReport {
+    /// Names of [`Self::annual_metrics`], in order: each end use and fuel total
+    /// [kWh], then unmet hours. The list is fixed, so every run of an analysis
+    /// has the same columns.
+    pub fn annual_metric_names() -> Vec<String> {
+        let empty = SummaryReport::new();
+        let rows = empty.compute_enduse_rows();
+        let mut names: Vec<String> = rows.iter().map(|r| format!("{} [kWh]", r.label)).collect();
+        names.extend(
+            fuel_totals(&rows)
+                .into_iter()
+                .map(|(label, _, _)| match label {
+                    "Total" => "Total Site Energy [kWh]".to_string(),
+                    l => format!("{l} [kWh]"),
+                }),
+        );
+        names.extend([
+            "Unmet Heating Hours [h]".to_string(),
+            "Unmet Cooling Hours [h]".to_string(),
+            "Unmet Hours [h]".to_string(),
+        ]);
+        names
+    }
+
+    /// Annual end uses and fuel totals [kWh] and unmet hours, the same numbers
+    /// as the summary CSV, in the order of [`Self::annual_metric_names`].
+    pub fn annual_metrics(&self) -> Vec<f64> {
+        let rows = self.compute_enduse_rows();
+        let mut values: Vec<f64> = rows.iter().map(|r| r.total).collect();
+        values.extend(fuel_totals(&rows).into_iter().map(|(_, _, total)| total));
+        values.extend([
+            self.unmet_heating_hours,
+            self.unmet_cooling_hours,
+            self.unmet_any_hours,
+        ]);
+        values
+    }
+}
+
 /// A single end-use row for the monthly breakdown table.
 struct EndUseRow {
     label: &'static str,
@@ -4173,24 +4212,6 @@ pub fn write_csv(results: &[TimestepResult], path: &Path) -> Result<(), OutputEr
 
     writer.flush()?;
     Ok(())
-}
-
-/// Write results from multiple parametric runs to separate CSV files.
-pub fn write_parametric_results(
-    run_results: &[(String, Vec<TimestepResult>)],
-    output_dir: &Path,
-) -> Result<Vec<std::path::PathBuf>, OutputError> {
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| OutputError::IoError(format!("{}: {}", output_dir.display(), e)))?;
-
-    let mut paths = Vec::new();
-    for (run_name, results) in run_results {
-        let filename = format!("{}.csv", run_name);
-        let path = output_dir.join(&filename);
-        write_csv(results, &path)?;
-        paths.push(path);
-    }
-    Ok(paths)
 }
 
 #[derive(Debug, thiserror::Error)]

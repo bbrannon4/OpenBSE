@@ -134,8 +134,8 @@ export function ParametricView({
         <div className="parametric-empty">
           <p>No parametric runs detected</p>
           <p className="hint">
-            Open a folder containing parametric results (multiple run CSVs
-            like baseline.csv, tight_setpoints.csv, etc.)
+            Open a folder containing parametric results: one CSV per run,
+            named like model_baseline_results.csv, model_tight_setpoints_results.csv.
           </p>
         </div>
       </div>

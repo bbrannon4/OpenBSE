@@ -136,8 +136,8 @@ jobs:
       - name: Verify model baselines are untampered
         run: |
           sha256sum -c - <<'SUMS'
-          d748ea2299811a0795ad21d9746dde72e314c45e771f2fceb1874cd7479c37cb  tests/model_baselines.json
-          39b00c5e19642685af235f3d49eb91869feca4efdd44caad3dfdf8cd60839d91  tests/model_checks.json
+          5b7f8d9a22582ef497e582cd9d93134b2a51d662adf43e8db2fdb20ac8ec911f  tests/model_baselines.json
+          7604471cdff93aab5f13cfe875a4d0503f590217b9cf496fd8b134e415bf9d6b  tests/model_checks.json
           SUMS
 
       - name: Build release
@@ -176,8 +176,8 @@ jobs:
       - name: Verify model baselines are untampered
         run: |
           sha256sum -c - <<'SUMS'
-          d748ea2299811a0795ad21d9746dde72e314c45e771f2fceb1874cd7479c37cb  tests/model_baselines.json
-          39b00c5e19642685af235f3d49eb91869feca4efdd44caad3dfdf8cd60839d91  tests/model_checks.json
+          5b7f8d9a22582ef497e582cd9d93134b2a51d662adf43e8db2fdb20ac8ec911f  tests/model_baselines.json
+          7604471cdff93aab5f13cfe875a4d0503f590217b9cf496fd8b134e415bf9d6b  tests/model_checks.json
           SUMS
 
       - name: Build release

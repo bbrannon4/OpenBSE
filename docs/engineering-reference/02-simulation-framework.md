@@ -8,11 +8,12 @@ control logic of each system type is in @sec-controls.
 
 ## Run sequence {#sec-run-sequence}
 
-**Source:** `openbse-cli/src/main.rs::main`.
+**Source:** `openbse-cli/src/main.rs::main`, `simulate_model`.
 
 A run of one model proceeds as follows. A parametric model expands into
-several runs first (`openbse-io/src/parametric.rs`), each following the same
-sequence.
+several runs first (`openbse-io/src/parametric.rs`), and an uncertainty
+analysis into the runs of its design (@sec-uncertainty); each run follows the
+same sequence.
 
 1. Parse the YAML model and validate its cross-references.
 2. Read the weather file. It must start on 1 January, hour 1, and cover the
@@ -447,6 +448,92 @@ loop's load:
 The order is a topological sort of these dependencies (Kahn's algorithm).
 Loops in a dependency cycle are appended at the end, and see heat from a loop
 later in the order on the next HVAC iteration.
+
+## Uncertainty and sensitivity analysis {#sec-uncertainty}
+
+**Source:** `openbse-io/src/uncertainty.rs`, `openbse-cli/src/uncertainty_cli.rs`.
+
+A number marked `!uncertain { value, min, max }` has the base value $x^0 =$
+`value` and the range $[a, b] = [$`min`, `max`$]$. Before deserialization the
+tag is replaced by the `value` node as written, so a plain run is the run of
+the same file with plain numbers. `openbse uncertainty` runs one design over
+the $n$ uncertain inputs. Run 0 is always the base case; every run is a full
+simulation (@sec-run-sequence) of the model with the run's values written into
+its YAML tree.
+
+**One-at-a-time** (`oat`, $2n+1$ runs). Run $2i-1$ sets input $i$ to $a_i$ and
+run $2i$ sets it to $b_i$, the others at base. For output $y$ the swing of
+input $i$ is
+
+$$
+S_i = y(b_i) - y(a_i),
+$$ {#eq-ua-swing}
+
+and inputs are ranked by $|S_i|$, the tornado ordering of a local sensitivity
+analysis about the base case.
+
+**Full factorial** (`factorial`, $3^n$ runs). Every combination of the levels
+$\{x^0_i, a_i, b_i\}$. The main effect of input $i$ is
+$\bar{y}\,|_{x_i = b_i} - \bar{y}\,|_{x_i = a_i}$, the mean over the runs at
+each level. The design is refused above `max_runs` (default 500).
+
+**Latin hypercube** (`lhs`; @mckay1979). For $N$ samples, each input's range is
+divided into $N$ intervals of equal probability. Sample $k$ of input $i$ is
+
+$$
+u_{ik} = \frac{\pi_i(k) + \xi_{ik}}{N}, \qquad x_{ik} = F_i^{-1}(u_{ik}),
+$$ {#eq-ua-lhs}
+
+where $\pi_i$ is a random permutation of $0 \ldots N-1$, drawn independently
+for each input, and $\xi_{ik}$ is uniform on $[0, 1)$. Each interval of each
+input is thus sampled exactly once. $F_i$ is uniform on $[a_i, b_i]$, or
+triangular with mode $x^0_i$ (`distribution: triangular`), whose inverse is
+
+$$
+F^{-1}(u) = \begin{cases}
+a + \sqrt{u\,(b-a)(c-a)} & u < \frac{c-a}{b-a} \\
+b - \sqrt{(1-u)(b-a)(b-c)} & \text{otherwise}
+\end{cases}, \quad c = x^0.
+$$ {#eq-ua-triangular}
+
+With `samples: unlimited` the design is a sequence of independent Latin
+hypercubes of `block_size` samples, so every finished block keeps its
+stratification. Inputs are ranked by the Spearman rank correlation between
+each input's samples and the output (ties take their average rank), a
+standard measure of monotone influence for Latin hypercube studies
+[@helton2003]. The random numbers come from SplitMix64 [@steele2014], kept in
+the engine so a seed gives the same runs on every version.
+
+**Statistics.** For each output the summary gives the base value, minimum,
+maximum, mean, sample standard deviation and the 5th, 25th, 50th, 75th and
+95th percentiles. A percentile interpolates linearly between order
+statistics: $Q(p) = y_{(\lfloor h \rfloor)} + (h - \lfloor h \rfloor)
+(y_{(\lfloor h \rfloor + 1)} - y_{(\lfloor h \rfloor)})$ with $h = (m-1)p$
+over $m$ sorted values, counted from 0 (type 7 of @hyndman1996). For `lhs`
+the statistics are over the samples, with the base run reported separately;
+for `oat` and `factorial` they are over the design points, which are not
+draws from a probability distribution.
+
+**Outputs** are the annual end uses and fuel totals of the summary report
+[kWh] and the building's unmet heating, cooling and total hours, one row per
+run in `<stem>_uncertainty_runs.csv`. Rows are appended as runs finish and the
+summary is rewritten after each run, so a cancelled analysis keeps every
+finished run. A run that fails is recorded with its error and left out of the
+statistics.
+
+**EnergyPlus comparison.** EnergyPlus has no built-in uncertainty analysis.
+Its `Parametric:*` objects, expanded by the ParametricPreprocessor, give
+explicit runs like `parametrics:` here; sampling and ranking are left to
+external tools. OpenBSE's designs are built in, so the base model and its
+analysis are one file.
+
+**Limitations.** One-at-a-time swings are local: they miss interactions and
+non-linearity away from the base case. Factorial main effects use three
+levels only. Spearman correlation measures monotone association and
+understates non-monotone effects; no variance-based (Sobol) indices or Morris
+elementary effects [@morris1991] are computed. Inputs are sampled
+independently (no correlation between inputs), and only numbers can be
+uncertain, not choices such as a weather file or a component type.
 
 ## Known limitations {#sec-framework-limitations}
 

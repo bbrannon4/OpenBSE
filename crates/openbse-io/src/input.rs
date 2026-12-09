@@ -67,6 +67,10 @@ pub struct ModelInput {
     /// Parametric run definitions
     #[serde(default)]
     pub parametrics: Option<ParametricInput>,
+    /// Uncertainty analysis settings for `openbse uncertainty`. The inputs
+    /// themselves are marked `!uncertain` where they are written.
+    #[serde(default)]
+    pub uncertainty: Option<crate::uncertainty::UncertaintySettings>,
     /// Reusable performance curves for equipment
     #[serde(default)]
     pub performance_curves: Vec<openbse_components::performance_curve::PerformanceCurve>,
@@ -3762,12 +3766,42 @@ pub fn load_model(path: &Path) -> Result<ModelInput, InputError> {
 ///
 /// Keys nested inside untagged enums are not checked: serde buffers that
 /// content before choosing a variant, so it never reaches the ignored-key hook.
+///
+/// `!uncertain { value, min, max }` numbers read as their `value`, so a model
+/// with uncertain inputs runs exactly as its base case.
 pub fn parse_model_yaml(yaml: &str) -> Result<ModelInput, InputError> {
+    if crate::uncertainty::mentions_tag(yaml) {
+        let (tree, _) = parse_model_tree(yaml)?;
+        return parse_model_value(tree);
+    }
+    deserialize_checked(serde_yaml::Deserializer::from_str(yaml))
+}
+
+/// Parse YAML into a tree with every `!uncertain` number replaced by its base
+/// `value`, and return the uncertain inputs found. Parametric and uncertainty
+/// runs edit this tree and build each run's model with [`parse_model_value`].
+pub fn parse_model_tree(
+    yaml: &str,
+) -> Result<(serde_yaml::Value, Vec<crate::uncertainty::UncertainInput>), InputError> {
+    let mut tree: serde_yaml::Value =
+        serde_yaml::from_str(yaml).map_err(|e| InputError::ParseError(e.to_string()))?;
+    let inputs = crate::uncertainty::extract_uncertain(&mut tree)
+        .map_err(|e| InputError::ParseError(e.to_string()))?;
+    Ok((tree, inputs))
+}
+
+/// Build a model from a YAML tree, with the same unknown-key check as
+/// [`parse_model_yaml`].
+pub fn parse_model_value(tree: serde_yaml::Value) -> Result<ModelInput, InputError> {
+    deserialize_checked(tree)
+}
+
+fn deserialize_checked<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ModelInput, InputError>
+where
+    D::Error: std::fmt::Display,
+{
     let mut unknown: Vec<String> = Vec::new();
-    let model: ModelInput =
-        serde_ignored::deserialize(serde_yaml::Deserializer::from_str(yaml), |path| {
-            unknown.push(path.to_string())
-        })
+    let model: ModelInput = serde_ignored::deserialize(de, |path| unknown.push(path.to_string()))
         .map_err(|e| InputError::ParseError(e.to_string()))?;
     if !unknown.is_empty() {
         return Err(InputError::ParseError(format!(

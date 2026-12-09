@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager};
 
@@ -204,22 +205,33 @@ struct SimulationDone {
     output_path: Option<String>,
 }
 
+/// Process id of the running simulation (0 when none), for `stop_simulation`.
+static RUNNING_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Run `openbse`. `uncertainty_args`, when given, runs `openbse uncertainty`
+/// with those extra flags (e.g. `["--mode", "lhs", "--samples", "50"]`).
 #[tauri::command]
 async fn run_simulation(
     app_handle: tauri::AppHandle,
     model_path: String,
     weather_path: Option<String>,
     output_path: String,
+    uncertainty_args: Option<Vec<String>>,
 ) -> Result<(), String> {
     let binary = find_openbse_binary(Some(&app_handle))?;
 
-    let mut args = vec![model_path.clone()];
+    let mut args = Vec::new();
+    if uncertainty_args.is_some() {
+        args.push("uncertainty".to_string());
+    }
+    args.push(model_path.clone());
     if let Some(ref wp) = weather_path {
         args.push("-w".to_string());
         args.push(wp.clone());
     }
     args.push("-o".to_string());
     args.push(output_path.clone());
+    args.extend(uncertainty_args.unwrap_or_default());
 
     // Run the entire blocking process on a dedicated thread so we don't
     // block the Tauri async runtime (which would prevent events from
@@ -234,6 +246,7 @@ async fn run_simulation(
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("Failed to start openbse: {e}"))?;
+            RUNNING_PID.store(child.id(), Ordering::SeqCst);
 
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -268,9 +281,9 @@ async fn run_simulation(
                 }
             });
 
-            let status = child
-                .wait()
-                .map_err(|e| format!("Failed to wait for openbse: {e}"))?;
+            let status = child.wait();
+            RUNNING_PID.store(0, Ordering::SeqCst);
+            let status = status.map_err(|e| format!("Failed to wait for openbse: {e}"))?;
 
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
@@ -310,6 +323,29 @@ async fn run_simulation(
     })
     .await
     .map_err(|e| format!("Join error: {e}"))?
+}
+
+/// Ask the running simulation to stop. On Unix this is Ctrl-C (SIGINT): an
+/// uncertainty analysis stops after its current run and keeps every finished
+/// run. Elsewhere the process is ended; finished runs are already on disk.
+#[tauri::command]
+fn stop_simulation() -> Result<(), String> {
+    let pid = RUNNING_PID.load(Ordering::SeqCst);
+    if pid == 0 {
+        return Ok(());
+    }
+    let status = if cfg!(unix) {
+        Command::new("kill")
+            .args(["-INT", &pid.to_string()])
+            .status()
+    } else {
+        Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .status()
+    };
+    status
+        .map_err(|e| format!("Failed to stop openbse: {e}"))
+        .map(|_| ())
 }
 
 #[tauri::command]
@@ -499,6 +535,7 @@ pub fn run() {
             read_yaml_file,
             write_yaml_file,
             run_simulation,
+            stop_simulation,
             list_csv_files,
             scan_project_folder,
             open_in_browser,

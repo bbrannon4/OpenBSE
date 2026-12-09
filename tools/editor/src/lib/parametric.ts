@@ -31,30 +31,47 @@ export interface ParametricGroup {
 /**
  * Detect parametric runs from a set of loaded result cases.
  *
- * Looks for the pattern: short-name CSVs like "baseline.csv",
- * "tight_setpoints.csv", "sweep_heating_setpoint_22.csv"
- * that are NOT the main model results or sizing files.
+ * The engine writes one `<stem>_<run>_results.csv` per run. A run's name is
+ * one of the model's `parametrics.runs` names or a generated `sweep_…` name.
+ * Older outputs also wrote a bare `<run>.csv`, which is still recognised.
  */
 export function detectParametricRuns(
   cases: ResultCase[],
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   model?: Record<string, any>
 ): ParametricGroup | null {
-  // Filter to only short-name CSVs (not *_results.csv, not *_sizing.csv, not *_summary.*)
-  const candidateIndices: number[] = [];
+  const knownNames = new Set<string>(
+    ((model?.parametrics?.runs ?? []) as { name?: string }[])
+      .map((r) => r.name)
+      .filter((n): n is string => typeof n === "string")
+  );
+  const runNameOf = (file: string): string | null => {
+    if (file.endsWith("_results.csv")) {
+      const stemRun = file.slice(0, -"_results.csv".length);
+      const sweep = stemRun.indexOf("_sweep_");
+      if (sweep >= 0) return stemRun.slice(sweep + 1);
+      for (const n of knownNames) {
+        if (stemRun.endsWith(`_${n}`)) return n;
+      }
+      return null;
+    }
+    // Older bare `<run>.csv` files.
+    if (file.endsWith(".csv") && !file.includes("sizing") && !file.includes("summary") && !file.includes("uncertainty")) {
+      return file.slice(0, -".csv".length);
+    }
+    return null;
+  };
+  const candidates: { idx: number; name: string }[] = [];
+  const seen = new Set<string>();
   for (let i = 0; i < cases.length; i++) {
-    const name = cases[i].name;
-    if (
-      !name.endsWith("_results.csv") &&
-      !name.includes("sizing") &&
-      !name.includes("summary") &&
-      name.endsWith(".csv")
-    ) {
-      candidateIndices.push(i);
+    const name = runNameOf(cases[i].name);
+    if (name !== null && !seen.has(name)) {
+      seen.add(name);
+      candidates.push({ idx: i, name });
     }
   }
 
-  if (candidateIndices.length < 2) return null;
+  if (candidates.length < 2) return null;
 
   // Try to extract run info from model YAML
   const modelRuns = model?.parametrics?.runs as
@@ -65,8 +82,7 @@ export function detectParametricRuns(
   let sweepParameter: string | null = null;
   const sweepValues: number[] = [];
 
-  for (const idx of candidateIndices) {
-    const name = cases[idx].name.replace(/\.csv$/, "");
+  for (const { idx, name } of candidates) {
 
     // Try to match to a model-defined run
     const modelRun = modelRuns?.find((r) => r.name === name);
