@@ -14,8 +14,12 @@ export interface ModelSurface {
   /** "outdoor", "ground", "adiabatic" or "zone: <name>"; null for shading. */
   boundary: string | null;
   vertices: V3[];
-  /** Index in `surfaces` or `shading_surfaces`, for the info panel. */
+  /** The model list the surface is in. */
   source: "surfaces" | "shading_surfaces";
+  /** Its index in that list, for writing edits back. */
+  index: number;
+  /** The surface a window or door sits in. */
+  parent: string | null;
 }
 
 export interface ModelGeometry {
@@ -49,12 +53,12 @@ export function modelGeometry(model: Model): ModelGeometry {
   const undrawn: string[] = [];
   const list = (key: string) => (Array.isArray(model[key]) ? (model[key] as Record<string, unknown>[]) : []);
 
-  for (const s of list("surfaces")) {
+  list("surfaces").forEach((s, index) => {
     const name = typeof s.name === "string" ? s.name : "(unnamed)";
     const verts = vertices(s.vertices);
     if (!verts) {
       undrawn.push(name);
-      continue;
+      return;
     }
     const type = typeof s.type === "string" ? s.type : "wall";
     // A wall with a parent surface is a door
@@ -67,17 +71,29 @@ export function modelGeometry(model: Model): ModelGeometry {
       boundary: boundaryText(s.boundary),
       vertices: verts,
       source: "surfaces",
+      index,
+      parent: typeof s.parent_surface === "string" ? s.parent_surface : null,
     });
-  }
-  for (const s of list("shading_surfaces")) {
+  });
+  list("shading_surfaces").forEach((s, index) => {
     const name = typeof s.name === "string" ? s.name : "(unnamed)";
     const verts = vertices(s.vertices);
     if (!verts) {
       undrawn.push(name);
-      continue;
+      return;
     }
-    surfaces.push({ name, kind: "shading", zone: null, construction: null, boundary: null, vertices: verts, source: "shading_surfaces" });
-  }
+    surfaces.push({
+      name,
+      kind: "shading",
+      zone: null,
+      construction: null,
+      boundary: null,
+      vertices: verts,
+      source: "shading_surfaces",
+      index,
+      parent: null,
+    });
+  });
   return { surfaces, undrawn };
 }
 

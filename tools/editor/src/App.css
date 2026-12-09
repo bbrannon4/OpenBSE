@@ -3794,3 +3794,54 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-muted);
   font-size: 11px;
 }
+
+/* Geometry editing */
+.geometry-toolbar-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+}
+
+.geometry-warning,
+.geometry-warning-text {
+  color: var(--yellow);
+}
+
+.geometry-warning-text {
+  margin: 8px 0 0;
+  font-size: 11px;
+}
+
+.geometry-fields {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.geometry-field {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+}
+
+.geometry-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.geometry-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.geometry-unit {
+  color: var(--text-muted);
+}
