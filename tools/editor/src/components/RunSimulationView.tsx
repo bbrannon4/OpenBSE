@@ -84,10 +84,19 @@ export function RunSimulationView({ model, modelPath, sim, updateModel, onOpenPa
             disabled={!modelPath || sim.status === "running"}
             title={modelPath ? "Run simulation (saves first if needed)" : "Save the model first"}
           >
-            {sim.status === "running" ? "Running..." : "Run Simulation"}
+            {sim.status === "running" && sim.kind === "simulation" ? "Running..." : "Run Simulation"}
           </button>
-          {label && <span className={`sim-status sim-status-${sim.status}`}>{label}</span>}
-          {sim.status === "success" && runMode === "design_loads" && designLoadsPath && (
+          {sim.status === "running" && (
+            <button className="btn-header" onClick={sim.stop} title="Stop the run">
+              Stop
+            </button>
+          )}
+          {label && (
+            <span className={`sim-status sim-status-${sim.status}`}>
+              {sim.kind === "uncertainty" ? `Uncertainty analysis: ${sim.status === "running" ? sim.progress : label}` : label}
+            </span>
+          )}
+          {sim.status === "success" && sim.kind === "simulation" && runMode === "design_loads" && designLoadsPath && (
             <span className="hint">
               Design loads written to <code>{designLoadsPath.split(/[\\/]/).pop()}</code>
             </span>

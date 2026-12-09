@@ -16,12 +16,22 @@ export function SimulationPanel({ modelPath, sim }: SimulationPanelProps) {
     if (sim.status === "running") setExpanded(true);
   }
   const label = statusLabel(sim.status);
+  const running = sim.status === "running";
 
   return (
     <div className="simulation-bar">
       <div className="simulation-toolbar">
         <div className="sim-toolbar-left">
-          {label && <span className={`sim-status sim-status-${sim.status}`}>{label}</span>}
+          {label && (
+            <span className={`sim-status sim-status-${sim.status}`}>
+              {sim.kind === "uncertainty" ? `Uncertainty analysis: ${running ? sim.progress : label}` : label}
+            </span>
+          )}
+          {running && (
+            <button className="btn-header" onClick={sim.stop} title="Stop the run (an uncertainty analysis keeps its finished runs)">
+              Stop
+            </button>
+          )}
           {sim.lines.length > 0 && (
             <button
               className="btn-header"
@@ -37,10 +47,10 @@ export function SimulationPanel({ modelPath, sim }: SimulationPanelProps) {
           <button
             className="btn-run"
             onClick={sim.run}
-            disabled={!modelPath || sim.status === "running"}
+            disabled={!modelPath || running}
             title={modelPath ? "Run simulation (saves first if needed)" : "Save the model first"}
           >
-            {sim.status === "running" ? "Running..." : "Run Simulation"}
+            {running && sim.kind === "simulation" ? "Running..." : "Run Simulation"}
           </button>
         </div>
       </div>

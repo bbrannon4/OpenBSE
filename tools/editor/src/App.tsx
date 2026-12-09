@@ -24,7 +24,7 @@ import { loadSettings, saveSettings, type UnitSystem } from "./lib/units";
 import { parseModel, serializeModel, type Model } from "./lib/yaml-doc";
 import { baseModel } from "./lib/uncertain";
 import { FIRST_PAGE, stageOf, type Stage, type ViewId } from "./lib/navigation";
-import { useSimulationRun } from "./lib/useSimulationRun";
+import { useSimulationRun, type RunKind } from "./lib/useSimulationRun";
 import logoSvg from "./assets/logo.svg";
 import "./App.css";
 
@@ -363,7 +363,11 @@ function App() {
     modelRef.current = model;
   }, [model]);
   const handleSimulationComplete = useCallback(
-    async (csvPath: string | null) => {
+    async (kind: RunKind, csvPath: string | null) => {
+      if (kind === "uncertainty") {
+        goTo("results-uncertainty");
+        return;
+      }
       const sim = (modelRef.current.simulation ?? {}) as Record<string, unknown>;
       // Design-loads runs write JSON, not a results CSV; stay on the Run page.
       if (!csvPath || sim.run_mode === "design_loads") return;
@@ -478,29 +482,32 @@ function App() {
 
   return (
     <div className="app">
-      <header className="app-header">
-        <img src={logoSvg} alt="OpenBSE Workbench" className="header-logo" />
-        <OpenMenu
-          items={[
-            { label: "Project Folder...", hint: "Model and results together", onClick: handleOpenFolder },
-            { label: "Model (YAML)...", hint: "Cmd+O", onClick: handleOpen },
-            { label: "Results (CSV)...", hint: "One or more results files", onClick: handleLoadResultsFile },
-          ]}
-        />
-        <span className="header-filename" title={filePath ?? undefined}>
-          {fileName}{dirty && " *"}
-        </span>
+      <header className="app-header app-header-stages">
+        <div className="header-side">
+          <img src={logoSvg} alt="OpenBSE Workbench" className="header-logo" />
+          <OpenMenu
+            items={[
+              { label: "Project Folder...", hint: "Model and results together", onClick: handleOpenFolder },
+              { label: "Model (YAML)...", hint: "Cmd+O", onClick: handleOpen },
+              { label: "Results (CSV)...", hint: "One or more results files", onClick: handleLoadResultsFile },
+            ]}
+          />
+          <span className="header-filename" title={filePath ?? undefined}>
+            {fileName}{dirty && " *"}
+          </span>
+        </div>
         <StageSwitch view={view} onSelectStage={goToStage} />
-        <span className="header-spacer" />
-        <button
-          className={`btn-header btn-unit-toggle ${unitSystem === "IP" ? "active" : ""}`}
-          onClick={toggleUnitSystem}
-          title={`Units: ${unitSystem} (click to switch to ${unitSystem === "SI" ? "IP" : "SI"})`}
-        >
-          {unitSystem}
-        </button>
-        <button className="btn-header btn-help" onClick={() => setHelpOpen(true)}
-          title="Help &amp; usage guide">?</button>
+        <div className="header-side header-side-right">
+          <button
+            className={`btn-header btn-unit-toggle ${unitSystem === "IP" ? "active" : ""}`}
+            onClick={toggleUnitSystem}
+            title={`Units: ${unitSystem} (click to switch to ${unitSystem === "SI" ? "IP" : "SI"})`}
+          >
+            {unitSystem}
+          </button>
+          <button className="btn-header btn-help" onClick={() => setHelpOpen(true)}
+            title="Help &amp; usage guide">?</button>
+        </div>
       </header>
       <SubTabs view={view} onSelect={goTo} right={stageOf(view) === "results" ? resultsStatus : undefined} />
 
