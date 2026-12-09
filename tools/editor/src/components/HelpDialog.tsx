@@ -101,7 +101,7 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
               </li>
               <li>
                 <strong>Uncertainty</strong>: uncertain inputs, analysis mode
-                and its own Run Analysis button.
+                and Run Analysis. The results open in Results › Uncertainty.
               </li>
             </ul>
           </section>
@@ -132,8 +132,9 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
                 charts across parametric runs.
               </li>
               <li>
-                <strong>Uncertainty</strong>: statistics and input rankings
-                from the last analysis.
+                <strong>Uncertainty</strong>: input rankings, distribution
+                charts, statistics and the table of runs from the last
+                analysis, updated as each run finishes.
               </li>
             </ul>
           </section>

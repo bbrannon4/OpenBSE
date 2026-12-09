@@ -108,7 +108,7 @@ export function RunSimulationView({ model, modelPath, sim, updateModel, onOpenPa
         {sim.lines.length > 0 ? (
           <SimulationLog
             lines={sim.lines}
-            resultCsvPath={sim.status === "success" ? sim.resultCsvPath : null}
+            resultCsvPath={sim.status === "success" && sim.kind === "simulation" ? sim.resultCsvPath : null}
             className="simulation-output-full"
           />
         ) : (

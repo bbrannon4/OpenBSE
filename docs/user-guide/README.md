@@ -1449,7 +1449,7 @@ For `lhs` the statistics are over the samples, and the base case is listed separ
 
 #### In the Workbench
 
-The **±** button beside any number marks it uncertain. The **Uncertainty** tab lists the uncertain inputs, sets the mode, and runs or stops the analysis. It reads the two result files as runs finish and charts the output chosen in its **Output** menu:
+The **±** button beside any number in Model › Inputs marks it uncertain. **Run › Uncertainty** lists the uncertain inputs, sets the mode, and runs or stops the analysis; the run bar at the foot of every page shows its progress. **Results › Uncertainty** opens when the analysis finishes. It reads the two result files as runs finish and charts the output chosen in its **Output** menu:
 
 - **Input ranking.** For `oat`, a tornado: each input's output at its min and at its max, about the base value. For `factorial`, the same chart with the mean over every run at the input's min and at its max (the main effect). For `lhs`, the Spearman rank correlation of each input with the output, from −1 to +1.
 - **Histogram** and **cumulative distribution** of the output (`lhs` and `factorial`), with the base value and the 5th, 50th and 95th percentiles marked. The percentiles are computed as the engine computes them, so they match the summary. One-at-a-time runs are not a sample, so they have no distribution.

@@ -15,6 +15,7 @@ import { ParametricView } from "./components/ParametricView";
 import { EnergyView } from "./components/EnergyView";
 import { ComfortView } from "./components/ComfortView";
 import { UncertaintyView } from "./components/UncertaintyView";
+import { UncertaintyResultsView } from "./components/UncertaintyResultsView";
 import { HelpDialog } from "./components/HelpDialog";
 import { parseSchema } from "./lib/schema";
 import type { ClassInfo } from "./lib/schema";
@@ -581,14 +582,22 @@ function App() {
           />
         );
       case "run-uncertainty":
-      case "results-uncertainty":
         return (
           <UncertaintyView
             model={model}
             modelPath={filePath}
-            dirty={dirty}
-            onSave={handleSave}
+            sim={sim}
             onModelChange={replaceModel}
+            onOpenResults={() => goTo("results-uncertainty")}
+          />
+        );
+      case "results-uncertainty":
+        return (
+          <UncertaintyResultsView
+            modelPath={filePath}
+            reloadKey={sim.resultsTick}
+            running={sim.status === "running" && sim.kind === "uncertainty"}
+            onOpenSetup={() => goTo("run-uncertainty")}
           />
         );
       case "charts":

@@ -55,7 +55,7 @@ export function SimulationPanel({ modelPath, sim }: SimulationPanelProps) {
         </div>
       </div>
       {expanded && sim.lines.length > 0 && (
-        <SimulationLog lines={sim.lines} resultCsvPath={sim.status === "success" ? sim.resultCsvPath : null} />
+        <SimulationLog lines={sim.lines} resultCsvPath={sim.status === "success" && sim.kind === "simulation" ? sim.resultCsvPath : null} />
       )}
     </div>
   );

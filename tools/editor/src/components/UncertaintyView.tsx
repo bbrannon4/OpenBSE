@@ -1,26 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { getRememberedWeather } from "../lib/weather-memory";
+import { useMemo } from "react";
 import type { Model } from "../lib/yaml-doc";
-import {
-  listUncertain,
-  parseUncertaintyRuns,
-  parseUncertaintySummary,
-  rangeErrors,
-  setAtPath,
-  uncertaintyRunsPath,
-  uncertaintySummaryPath,
-  UNCERTAIN_KEY,
-} from "../lib/uncertain";
-import type {
-  Distribution,
-  UncertainEntry,
-  UncertainSpec,
-  UncertaintyRuns,
-  UncertaintySummary,
-} from "../lib/uncertain";
-import { UncertaintyResults } from "./UncertaintyResults";
+import { listUncertain, rangeErrors, setAtPath, UNCERTAIN_KEY } from "../lib/uncertain";
+import type { Distribution, UncertainEntry, UncertainSpec } from "../lib/uncertain";
+import type { SimulationRun } from "../lib/useSimulationRun";
 
 type Mode = "oat" | "factorial" | "lhs";
 
@@ -36,12 +18,10 @@ interface Settings {
 interface UncertaintyViewProps {
   model: Model;
   modelPath: string | null;
-  dirty: boolean;
-  onSave: () => Promise<void>;
+  sim: SimulationRun;
   onModelChange: (model: Model) => void;
+  onOpenResults: () => void;
 }
-
-type RunStatus = "idle" | "running" | "success" | "error";
 
 const MODE_HELP: Record<Mode, string> = {
   oat: "One-at-a-time: the base run, then each input at its min and at its max (2n+1 runs). Ranks inputs by swing.",
@@ -49,8 +29,8 @@ const MODE_HELP: Record<Mode, string> = {
   lhs: "Latin hypercube sampling: N runs spread evenly over every input's range. Statistics and Spearman rankings.",
 };
 
-/** Mark uncertain inputs, run `openbse uncertainty` and read its summary. */
-export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange }: UncertaintyViewProps) {
+/** Run › Uncertainty: the uncertain inputs, the analysis settings and Run Analysis. Results › Uncertainty shows the results. */
+export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenResults }: UncertaintyViewProps) {
   const entries = useMemo(() => listUncertain(model), [model]);
   const settings: Settings = (model.uncertainty as Settings | undefined) ?? {};
   const mode: Mode = settings.mode ?? "oat";
@@ -65,44 +45,21 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
           : (settings.samples ?? Math.max(10 * n, 20)) + 1;
   const maxRuns = settings.max_runs ?? 500;
 
-  const [status, setStatus] = useState<RunStatus>("idle");
-  const [lastLine, setLastLine] = useState("");
-  const [progress, setProgress] = useState("");
-  const [results, setResults] = useState<Results>({ summary: null, runs: null });
-
-  // Bumped as runs finish, to re-read the result files.
-  const [summaryTick, setSummaryTick] = useState(0);
-
-  useEffect(() => {
-    let cancelled = false;
-    readResults(modelPath).then((r) => {
-      if (!cancelled) setResults(r);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [modelPath, summaryTick]);
-
-  useEffect(() => {
-    const unOut = listen<{ stream: string; line: string }>("simulation-output", (e) => {
-      const line = e.payload.line;
-      const m = /Uncertainty run (\d+\/\S+): (.*)$/.exec(line);
-      if (m) {
-        setProgress(`Run ${m[1]}: ${m[2]}`);
-        // A run starting means the one before it has been written.
-        setSummaryTick((t) => t + 1);
+  // The analysis runs in the App's run hook, so it carries on when this page closes.
+  const running = sim.status === "running";
+  const ours = sim.kind === "uncertainty";
+  const status = ours ? sim.status : "idle";
+  // The newest warning, error or progress line of the analysis
+  const lastLine = useMemo(() => {
+    if (!ours) return "";
+    for (let i = sim.lines.length - 1; i >= 0; i--) {
+      const line = sim.lines[i].line;
+      if (/ERROR|WARN|Error|Uncertainty run /.test(line) || sim.lines[i].stream === "stderr") {
+        return line.replace(/^\[[^\]]*\]\s*/, "");
       }
-      if (/ERROR|WARN|Error/.test(line) || m) setLastLine(line.replace(/^\[[^\]]*\]\s*/, ""));
-    });
-    const unDone = listen<{ success: boolean }>("simulation-done", (e) => {
-      setStatus(e.payload.success ? "success" : "error");
-      setSummaryTick((t) => t + 1);
-    });
-    return () => {
-      unOut.then((f) => f());
-      unDone.then((f) => f());
-    };
-  }, []);
+    }
+    return "";
+  }, [ours, sim.lines]);
 
   const setSettings = (patch: Partial<Settings>) => {
     const next: Record<string, unknown> = { ...settings, ...patch };
@@ -116,30 +73,6 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
     onModelChange(setAtPath(model, entry.path, { [UNCERTAIN_KEY]: spec }));
   };
 
-  const run = useCallback(async () => {
-    if (!modelPath) return;
-    if (dirty) await onSave();
-    setStatus("running");
-    setProgress("Starting...");
-    setLastLine("");
-    try {
-      await invoke("run_simulation", {
-        modelPath,
-        weatherPath: getRememberedWeather(modelPath),
-        outputPath: modelPath.replace(/\.(yaml|yml)$/i, "_results.csv"),
-        uncertaintyArgs: [],
-      });
-    } catch (e) {
-      setStatus("error");
-      setLastLine(String(e));
-    }
-  }, [modelPath, dirty, onSave]);
-
-  const stop = useCallback(async () => {
-    setProgress("Stopping after the current run...");
-    await invoke("stop_simulation");
-  }, []);
-
   const tooMany = mode === "factorial" && plannedRuns !== null && plannedRuns > maxRuns;
   const invalid = entries.some((e) => rangeErrors(e.spec).length > 0);
 
@@ -149,7 +82,7 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
         <h3>Uncertain inputs ({n})</h3>
         {n === 0 ? (
           <p className="hint">
-            No inputs are marked uncertain. In the Edit view, press <b>±</b> next to any number to give it a min and
+            No inputs are marked uncertain. In Model › Inputs, press <b>±</b> next to any number to give it a min and
             max. The number you entered stays the base case.
           </p>
         ) : (
@@ -281,56 +214,38 @@ export function UncertaintyView({ model, modelPath, dirty, onSave, onModelChange
         <div className="uncertainty-run">
           <button
             className="btn-run"
-            onClick={run}
-            disabled={!modelPath || n === 0 || status === "running" || tooMany || invalid}
-            title={!modelPath ? "Save the model first" : "Run openbse uncertainty (saves first if needed)"}
+            onClick={sim.runUncertainty}
+            disabled={!modelPath || n === 0 || running || tooMany || invalid}
+            title={
+              !modelPath
+                ? "Save the model first"
+                : running && !ours
+                  ? "A simulation is running"
+                  : "Run openbse uncertainty (saves first if needed)"
+            }
           >
             {status === "running" ? "Running..." : "Run Analysis"}
           </button>
           {status === "running" && (
-            <button className="btn-header" onClick={stop} title="Stop after the current run; finished runs are kept">
+            <button className="btn-header" onClick={sim.stop} title="Stop after the current run; finished runs are kept">
               Stop
             </button>
           )}
-          <span className={`sim-status sim-status-${status}`}>{status === "running" ? progress : status === "success" ? "Complete" : status === "error" ? "Failed" : ""}</span>
+          <span className={`sim-status sim-status-${status}`}>{status === "running" ? sim.progress : status === "success" ? "Complete" : status === "error" ? "Failed" : ""}</span>
         </div>
         {lastLine && <pre className="uncertainty-log">{lastLine}</pre>}
       </section>
 
       <section className="uncertainty-section">
         <h3>Results</h3>
-        <UncertaintyResults summary={results.summary} runs={results.runs} />
+        <p className="hint">
+          Charts, statistics and every run's inputs and outputs are in Results › Uncertainty, which opens when an
+          analysis finishes and updates as each run is written.{" "}
+          <button className="btn-link" onClick={onOpenResults}>
+            View Results
+          </button>
+        </p>
       </section>
     </div>
   );
-}
-
-interface Results {
-  summary: UncertaintySummary | null;
-  runs: UncertaintyRuns | null;
-}
-
-/** The model's analysis summary and run table; null for a file that isn't there yet. */
-async function readResults(modelPath: string | null): Promise<Results> {
-  if (!modelPath) return { summary: null, runs: null };
-  // A file that doesn't start as the engine writes it is treated as missing.
-  const read = (path: string, start: string) =>
-    invoke<string>("read_yaml_file", { path })
-      .then((t) => (t.startsWith(start) ? t : null))
-      .catch(() => null);
-  const [summaryText, runsText] = await Promise.all([
-    read(uncertaintySummaryPath(modelPath), "Uncertainty Analysis Summary"),
-    read(uncertaintyRunsPath(modelPath), "run,case,status"),
-  ]);
-  const summary = summaryText !== null ? parseUncertaintySummary(summaryText) : null;
-  // Use the summary's input count when it describes the same analysis as the
-  // run table; otherwise the inputs are the columns before the first kWh/h one.
-  let runs: UncertaintyRuns | null = null;
-  if (runsText !== null) {
-    const labels = summary?.inputs?.rows.map((r) => r[0]);
-    const byCount = labels && parseUncertaintyRuns(runsText, labels.length);
-    const matches = labels && byCount && byCount.inputNames.join("\n") === labels.join("\n");
-    runs = matches && byCount ? byCount : parseUncertaintyRuns(runsText);
-  }
-  return { summary, runs };
 }
