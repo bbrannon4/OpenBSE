@@ -37,91 +37,106 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
           <section className="help-section">
             <h3>Getting Started</h3>
             <p>
-              OpenBSE Workbench is an integrated environment for editing building
-              energy simulation models, viewing HVAC network topology, and
-              exploring simulation results.
+              OpenBSE Workbench edits building energy models, runs the
+              OpenBSE engine and shows its results. The three buttons in the
+              header are the three stages of that work:
+              <strong> Model</strong>, <strong>Run</strong> and
+              <strong> Results</strong>. Each stage has its own pages, shown as
+              tabs under the header, and reopens on the page you left it on.
             </p>
             <ol>
               <li>
-                <strong>Open Folder</strong> to load a project directory. The
-                workbench auto-detects YAML model files and CSV result files.
+                <strong>Open › Project Folder</strong> loads a directory: the
+                Workbench finds its YAML model and CSV result files.
               </li>
               <li>
-                Or use <strong>Open YAML</strong> / <strong>Open CSV</strong> to
-                load files individually.
+                <strong>Open › Model</strong> and <strong>Open › Results</strong>
+                load files one at a time.
               </li>
               <li>
-                Switch between <strong>Edit</strong>, <strong>Network</strong>,
-                and <strong>Charts</strong> views using the tabs in the header.
+                The run bar at the foot of every page picks the weather file
+                and runs the model.
               </li>
             </ol>
           </section>
 
           <section className="help-section">
-            <h3>Edit View</h3>
-            <p>
-              The model editor shows all object classes from the OpenBSE schema
-              in the left panel. Click a class to edit its properties. Array
-              classes (zones, surfaces, schedules, etc.) support multiple
-              instances with add, duplicate, delete, and reorder controls.
-            </p>
-          </section>
-
-          <section className="help-section">
-            <h3>Network View</h3>
-            <p>
-              Visualizes the HVAC system topology from the loaded YAML model.
-              Toggle between <strong>Air Side</strong> (air handlers, coils,
-              fans, zones) and <strong>Water Side</strong> (pumps, boilers,
-              chillers, cooling towers).
-            </p>
-            <p>
-              Click any component node to see its output variables in the right
-              panel. Check variables to select them for charting — selections
-              persist when you switch to the Charts tab.
-            </p>
-          </section>
-
-          <section className="help-section">
-            <h3>Charts View</h3>
-            <p>
-              Time-series charts for simulation results. The left panel shows all
-              CSV variables organized by zone or component type. Check variables
-              to plot them. Features:
-            </p>
+            <h3>Model</h3>
             <ul>
               <li>
-                <strong>Multiple Y-axes</strong> — variables are auto-grouped by
-                unit
+                <strong>Inputs</strong>: every object class in the OpenBSE
+                schema, listed on the left. Array classes (zones, surfaces,
+                schedules) have add, duplicate, delete and reorder controls.
+                The <strong>±</strong> button next to a number gives it a range
+                for uncertainty analysis.
               </li>
               <li>
-                <strong>Zoom &amp; pan</strong> — scroll wheel to zoom, drag the
-                slider at the bottom, or use the box-zoom tool
+                <strong>Geometry</strong>: a read-only 3D view of the surfaces
+                that have vertices, coloured by type, zone or boundary
+                condition. Drag to orbit, scroll to zoom, right-drag to pan;
+                click a surface to see its details.
               </li>
               <li>
-                <strong>Aggregation</strong> — switch between Raw, Hourly,
-                Daily, and Monthly averages
-              </li>
-              <li>
-                <strong>Summary statistics</strong> — toggle the Stats panel to
-                see min/max/mean/total for selected variables
-              </li>
-              <li>
-                <strong>Variable browser modes</strong> — switch between "By
-                Zone" and "By Component" grouping. Right-click to expand or
-                collapse all.
+                <strong>HVAC Network</strong>: the air-side and water-side
+                system topology. With results loaded, clicking a component
+                lists its output variables; ticked variables carry over to
+                Results › Time Series.
               </li>
             </ul>
           </section>
 
           <section className="help-section">
-            <h3>Running Simulations</h3>
+            <h3>Run</h3>
+            <ul>
+              <li>
+                <strong>Simulation</strong>: the model file, weather file, run
+                mode (annual or design loads) and the full engine log. The
+                model is saved before every run. An annual run opens its
+                results in Results when it finishes, whichever page is open.
+              </li>
+              <li>
+                <strong>Parametric Runs</strong>: the parametric cases (explicit
+                runs and sweeps) and the switch that turns them on. With cases
+                on, Run Simulation runs them instead of the base model.
+              </li>
+              <li>
+                <strong>Uncertainty</strong>: uncertain inputs, analysis mode
+                and Run Analysis. The results open in Results › Uncertainty.
+              </li>
+            </ul>
+          </section>
+
+          <section className="help-section">
+            <h3>Results</h3>
             <p>
-              In Edit view, the bottom bar has simulation controls. Select a
-              weather file (EPW), then click <strong>Run Simulation</strong>. The
-              model is auto-saved before running. Results are automatically
-              loaded into the Charts view when the simulation completes.
+              The loaded results file and selected-variable count are shown on
+              the right of the Results tabs.
             </p>
+            <ul>
+              <li>
+                <strong>Time Series</strong>: plots of any CSV variable, with
+                axes grouped by unit, zoom and pan, Raw / Hourly / Daily /
+                Monthly aggregation, a statistics table and the HTML summary
+                report. Variables are grouped by zone or by component.
+              </li>
+              <li>
+                <strong>Energy</strong>: monthly and annual energy by end use,
+                and unmet hours.
+              </li>
+              <li>
+                <strong>Comfort</strong>: the comfort grid in 3D and plan, by
+                hour or as annual statistics.
+              </li>
+              <li>
+                <strong>Parametric</strong>: summary, comparison and sweep
+                charts across parametric runs.
+              </li>
+              <li>
+                <strong>Uncertainty</strong>: input rankings, distribution
+                charts, statistics and the table of runs from the last
+                analysis, updated as each run finishes.
+              </li>
+            </ul>
           </section>
 
           <section className="help-section">

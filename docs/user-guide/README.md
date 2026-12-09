@@ -1449,7 +1449,7 @@ For `lhs` the statistics are over the samples, and the base case is listed separ
 
 #### In the Workbench
 
-The **±** button beside any number marks it uncertain. The **Uncertainty** tab lists the uncertain inputs, sets the mode, and runs or stops the analysis. It reads the two result files as runs finish and charts the output chosen in its **Output** menu:
+The **±** button beside any number in Model › Inputs marks it uncertain. **Run › Uncertainty** lists the uncertain inputs, sets the mode, and runs or stops the analysis; the run bar at the foot of every page shows its progress. **Results › Uncertainty** opens when the analysis finishes. It reads the two result files as runs finish and charts the output chosen in its **Output** menu:
 
 - **Input ranking.** For `oat`, a tornado: each input's output at its min and at its max, about the base value. For `factorial`, the same chart with the mean over every run at the input's min and at its max (the main effect). For `lhs`, the Spearman rank correlation of each input with the output, from −1 to +1.
 - **Histogram** and **cumulative distribution** of the output (`lhs` and `factorial`), with the base value and the 5th, 50th and 95th percentiles marked. The percentiles are computed as the engine computes them, so they match the summary. One-at-a-time runs are not a sample, so they have no distribution.
@@ -1790,7 +1790,7 @@ Set `summary_report: false` to suppress report generation.
 
 ### Spatial Comfort Grid
 
-The optional `comfort_grid` block lays occupant points across each zone's floor and gives every point its own mean radiant temperature (MRT) and direct-sun exposure. Results go to `<stem>_comfort.json`, which the Workbench's Comfort tab displays.
+The optional `comfort_grid` block lays occupant points across each zone's floor and gives every point its own mean radiant temperature (MRT) and direct-sun exposure. Results go to `<stem>_comfort.json`, which the Workbench shows in Results › Comfort.
 
 > **Physics limit.** Zone air is well mixed: there is one air node per zone, so air temperature and humidity are the same at every point. All variation across the room comes from the radiant field (warm or cold glass and walls, from their view factors) and from direct sun on the occupant. The grid is **not** a CFD air-temperature field and does not show stratification, drafts or jets.
 
@@ -1825,7 +1825,7 @@ Occupant parameters (met, clo, air velocity, solar absorptivity) come from each 
 
 **Output.** `<stem>_comfort.json` holds the grid points, view factors, hourly surface temperatures, hourly window beam irradiance, the hourly sun direction, hourly zone air temperature, RH and occupancy, and per-point annual statistics: comfortable, cold, hot and sunlit occupied hours, and mean and maximum operative temperature. A viewer recomputes any hour's MRT from the view factors and surface temperatures, so the file does not store every point for every hour. For the DOE large office (178,000 points) a full year is about 45 MB, and the grid adds well under 1% to the run time.
 
-**Comfort tab.** The Workbench's Comfort tab opens `<stem>_comfort.json` for the loaded model:
+**Workbench.** Results › Comfort opens `<stem>_comfort.json` for the loaded model:
 
 - **Hour mode:** pick a metric (operative temperature, MRT, sun on the occupant as an MRT increase, PMV or PPD), a day and an hour, or press Play to step through the day.
 - **Annual mode:** shows the per-point statistics over the run period: comfortable, too cold, too warm and in-sun hours as a share of occupied hours, and mean and maximum operative temperature. The status bar gives the **spatial comfort autonomy**, the share of floor area comfortable for at least a chosen share of occupied hours (80% by default).
@@ -1833,7 +1833,7 @@ Occupant parameters (met, clo, air velocity, solar absorptivity) come from each 
 - **Zones:** show any subset of zones. Pick a whole floor (level) in one click, or tick zones individually; a filter box helps in large models.
 - **Export PNG** saves the view with its title, legend, north arrow and the well-mixed-air note.
 
-Colour scales are fixed per metric so colours mean the same thing at every hour. In hour mode the tab recomputes the chosen hour from the file with the same formulas as the engine; over a year it reproduces the engine's per-point statistics to within the file's rounding.
+Colour scales are fixed per metric so colours mean the same thing at every hour. In hour mode the page recomputes the chosen hour from the file with the same formulas as the engine; over a year it reproduces the engine's per-point statistics to within the file's rounding.
 
 See `examples/comfort_perimeter_office.yaml`.
 
@@ -1950,7 +1950,7 @@ Example models in the `examples/` directory demonstrate different system types a
 | [`parametric_sweep.yaml`](../../examples/parametric_sweep.yaml) | Parametric sweep analysis — explicit runs with overrides plus auto-generated sweep runs. |
 | [`uncertainty_analysis.yaml`](../../examples/uncertainty_analysis.yaml) | Uncertainty and sensitivity analysis: six `!uncertain` inputs (envelope, infiltration, setpoint, fan, lighting) and an `uncertainty:` block. Run with `openbse uncertainty`. |
 | [`1zone_uncontrolled.yaml`](../../examples/1zone_uncontrolled.yaml) | Single-zone free-floating model — no HVAC, just building envelope. |
-| [`comfort_perimeter_office.yaml`](../../examples/comfort_perimeter_office.yaml) | Corner perimeter office with south and west glazing and a `comfort_grid` block: per-point MRT, sun patches and annual comfort statistics for the Workbench's Comfort tab. |
+| [`comfort_perimeter_office.yaml`](../../examples/comfort_perimeter_office.yaml) | Corner perimeter office with south and west glazing and a `comfort_grid` block: per-point MRT, sun patches and annual comfort statistics for the Workbench's Results › Comfort page. |
 
 ---
 
