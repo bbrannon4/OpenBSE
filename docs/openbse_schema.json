@@ -270,7 +270,7 @@
       "type": "object",
       "description": "Global simulation parameters.",
       "properties": {
-        "timesteps_per_hour": { "type": "integer", "default": 1, "minimum": 1, "maximum": 60, "description": "Number of simulation timesteps per hour." },
+        "timesteps_per_hour": { "type": "integer", "default": 1, "minimum": 1, "maximum": 60, "description": "Number of simulation timesteps per hour. Must divide evenly into 60 (1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30 or 60), as EnergyPlus Timestep requires." },
         "current_timestep_predictor": { "type": "boolean", "default": true, "description": "Evaluate the HVAC mode predictor with the current timestep's gains and weather (refreshed once after the first HVAC iteration), as EnergyPlus does. Set false to carry it over from the previous timestep, which adds a one-timestep lag when a load switches on in a lightweight, idle zone." },
         "start_month": { "type": "integer", "default": 1, "minimum": 1, "maximum": 12 },
         "start_day": { "type": "integer", "default": 1, "minimum": 1, "maximum": 31 },

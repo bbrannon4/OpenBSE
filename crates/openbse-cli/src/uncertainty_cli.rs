@@ -77,6 +77,7 @@ pub(crate) fn run(
     let (base_tree, inputs) = parse_model_tree(yaml)
         .with_context(|| format!("Failed to parse model from {}", ctx.input.display()))?;
     let design = Design::new(inputs, &settings)?;
+    uncertainty::check_integer_fields(&base_tree, &design.inputs)?;
 
     info!(
         "Uncertainty analysis: mode {}, {} uncertain input(s), {}",
@@ -145,6 +146,9 @@ pub(crate) fn run(
         })
     })?;
 
+    if let Some(reason) = &outcome.stop_reason {
+        warn!("Stopped early: {reason}");
+    }
     report(&design, &names, &outcome);
     info!("Results table: {}", files.runs_path.display());
     info!("Summary: {}", files.summary_path.display());

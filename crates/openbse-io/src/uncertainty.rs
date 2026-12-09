@@ -454,6 +454,55 @@ pub fn set_at_path(root: &mut Value, path: &[PathSeg], v: f64, integer: bool) ->
     true
 }
 
+/// A value strictly inside (`min`, `max`) that is not a whole number.
+fn non_integer_probe(min: f64, max: f64) -> Option<f64> {
+    let mid = 0.5 * (min + max);
+    [mid, mid.floor() + 0.5, mid + 0.5 * (max - mid)]
+        .into_iter()
+        .find(|p| *p > min && *p < max && p.fract() != 0.0)
+}
+
+/// Refuse a fractional range on a field that takes whole numbers.
+///
+/// Each input without `integer: true` is set, alone, to a fractional value in
+/// its range and the model is rebuilt; if the model accepts its base values but
+/// not that one, the field takes whole numbers (a u32 count, say) and every
+/// fractional sample would fail. Asking the model itself covers every field,
+/// whatever its type or wherever it sits, with no list or schema to drift.
+/// When the base model itself does not build there is nothing to compare with,
+/// and the runs report that error.
+pub fn check_integer_fields(
+    base: &Value,
+    inputs: &[UncertainInput],
+) -> Result<(), UncertaintyError> {
+    if crate::input::parse_model_value(base.clone()).is_err() {
+        return Ok(());
+    }
+    for input in inputs.iter().filter(|i| !i.integer) {
+        let Some(probe) = non_integer_probe(input.min, input.max) else {
+            continue;
+        };
+        let mut tree = base.clone();
+        if !set_at_path(&mut tree, &input.path, probe, false) {
+            return err(format!("cannot find {} in the model", input.path_text()));
+        }
+        if let Err(e) = crate::input::parse_model_value(tree) {
+            let at = input.path_text();
+            let named = if input.label == at {
+                String::new()
+            } else {
+                format!(" ({})", input.label)
+            };
+            return err(format!(
+                "`!uncertain` at {at}{named}: the field takes whole numbers, so fractional \
+                 samples would fail; add `integer: true` to the tag to round them \
+                 (the model refused {probe}: {e})"
+            ));
+        }
+    }
+    Ok(())
+}
+
 // ─── Run designs ─────────────────────────────────────────────────────────────
 
 /// Level of an input in a one-at-a-time or factorial run.
@@ -1018,8 +1067,16 @@ impl AnalysisFiles {
         output_names: &[String],
         records: &[RunRecord],
         status: &str,
+        stop_reason: Option<&str>,
     ) -> std::io::Result<()> {
-        let text = summary_text(&self.model_name, design, output_names, records, status);
+        let text = summary_text(
+            &self.model_name,
+            design,
+            output_names,
+            records,
+            status,
+            stop_reason,
+        );
         let tmp = self.summary_path.with_extension("csv.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &self.summary_path)
@@ -1028,13 +1085,14 @@ impl AnalysisFiles {
 
 /// The summary CSV: design, inputs, statistics per output and input rankings.
 /// Outputs that are zero in every run are left out. `status` is `in
-/// progress`, `complete` or `stopped early`.
+/// progress`, `complete` or `stopped early`; `stop_reason` says why it stopped.
 pub fn summary_text(
     model_name: &str,
     design: &Design,
     output_names: &[String],
     records: &[RunRecord],
     status: &str,
+    stop_reason: Option<&str>,
 ) -> String {
     let mut s = String::new();
     let ok: Vec<&RunRecord> = records.iter().filter(|r| r.outputs.is_ok()).collect();
@@ -1059,6 +1117,9 @@ pub fn summary_text(
     s.push_str(&format!("Runs finished,{}\n", ok.len()));
     s.push_str(&format!("Runs failed,{failed}\n"));
     s.push_str(&format!("Status,{status}\n"));
+    if let Some(reason) = stop_reason {
+        s.push_str(&format!("Stop reason,{}\n", csv_field(reason)));
+    }
     if design.mode == Mode::Factorial {
         s.push_str(
             "Note,Factorial percentiles describe the min/base/max grid points; \
@@ -1158,18 +1219,60 @@ pub fn summary_text(
 
 // ─── Runner ──────────────────────────────────────────────────────────────────
 
+/// An analysis stops once its first this-many runs have all failed. Run 0 is
+/// always the base model, so this only trips when the model as written (or
+/// every value tried so far) fails: if a fraction f of the input space fails
+/// at random, a design is stopped wrongly with probability f^10, 0.1 % at
+/// f = 50 %. It costs at most 10 wasted runs.
+pub const FIRST_RUNS_ALL_FAILED: usize = 10;
+
+/// A Latin hypercube analysis stops after this many failures in a row at any
+/// point (sample order is random, so a long streak means something systematic,
+/// such as a full disk). A design with a fraction f of failing runs sees about
+/// L(1-f)f^30 such streaks in L runs: 5e-5 in 100 000 runs at f = 50 %.
+/// One-at-a-time and factorial runs follow the grid order, where a failing
+/// region of the inputs can be a long unbroken streak, so they use only
+/// [`FIRST_RUNS_ALL_FAILED`]; they end on their own anyway.
+pub const MAX_CONSECUTIVE_FAILURES: usize = 30;
+
 /// How an analysis ended.
 #[derive(Debug)]
 pub struct AnalysisOutcome {
     pub records: Vec<RunRecord>,
-    /// `cancel` was set before the design finished.
+    /// `cancel` was set, or runs kept failing, before the design finished.
     pub stopped_early: bool,
+    /// Why it stopped early.
+    pub stop_reason: Option<String>,
+}
+
+/// Why runs that keep failing should stop the analysis, if they should.
+fn failure_stop(mode: Mode, records: &[RunRecord]) -> Option<String> {
+    let streak = records
+        .iter()
+        .rev()
+        .take_while(|r| r.outputs.is_err())
+        .count();
+    if streak == records.len() && streak >= FIRST_RUNS_ALL_FAILED {
+        return Some(format!(
+            "the first {streak} runs all failed; fix the model or its uncertain inputs \
+             (the status column of the results table gives each error)"
+        ));
+    }
+    if mode == Mode::Lhs && streak >= MAX_CONSECUTIVE_FAILURES {
+        return Some(format!(
+            "{streak} runs in a row failed; the status column of the results table gives \
+             each error"
+        ));
+    }
+    None
 }
 
 /// Run `design`, calling `simulate` for each run and recording what it returns.
 ///
 /// `cancel` is checked before each run: once set, the analysis stops and keeps
-/// the runs finished so far. A failed run is recorded and the analysis goes on.
+/// the runs finished so far. A failed run is recorded and the analysis goes on,
+/// unless runs keep failing (see [`FIRST_RUNS_ALL_FAILED`] and
+/// [`MAX_CONSECUTIVE_FAILURES`]), which stops it early.
 /// `files`, when given, receives each row as it finishes and a fresh summary.
 pub fn run_analysis<F>(
     design: &Design,
@@ -1182,10 +1285,10 @@ where
     F: FnMut(&PlannedRun) -> Result<Vec<f64>, String>,
 {
     let mut records = Vec::new();
-    let mut stopped_early = false;
+    let mut stop_reason = None;
     for run in design.runs() {
         if cancel.load(Ordering::SeqCst) {
-            stopped_early = true;
+            stop_reason = Some("cancelled".to_string());
             break;
         }
         let outputs = simulate(&run).and_then(|o| {
@@ -1204,21 +1307,33 @@ where
             f.append(design, &record)?;
         }
         records.push(record);
+        stop_reason = failure_stop(design.mode, &records);
+        if stop_reason.is_some() {
+            break;
+        }
         if let Some(f) = files.as_deref_mut() {
-            f.write_summary(design, output_names, &records, "in progress")?;
+            f.write_summary(design, output_names, &records, "in progress", None)?;
         }
     }
+    let stopped_early = stop_reason.is_some();
     if let Some(f) = files {
         let status = if stopped_early {
             "stopped early"
         } else {
             "complete"
         };
-        f.write_summary(design, output_names, &records, status)?;
+        f.write_summary(
+            design,
+            output_names,
+            &records,
+            status,
+            stop_reason.as_deref(),
+        )?;
     }
     Ok(AnalysisOutcome {
         records,
         stopped_early,
+        stop_reason,
     })
 }
 
@@ -1544,8 +1659,118 @@ simulation:
         .unwrap();
         assert_eq!(out.records.len(), 3);
         assert!(out.records[1].outputs.is_err());
-        let text = summary_text("m", &d, &names, &out.records, "complete");
+        let text = summary_text("m", &d, &names, &out.records, "complete", None);
         assert!(text.contains("Runs failed,1"), "{text}");
+    }
+
+    #[test]
+    fn unlimited_lhs_stops_when_every_run_fails() {
+        let dir = std::env::temp_dir().join(format!("openbse-ua-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = design(2, Mode::Lhs, Some(Samples::Unlimited));
+        let names = vec!["y".to_string()];
+        let mut files = AnalysisFiles::create(&dir, "m", &d, &names).unwrap();
+        let out = run_analysis(
+            &d,
+            &names,
+            &AtomicBool::new(false),
+            Some(&mut files),
+            |_| Err("invalid type: floating point".into()),
+        )
+        .unwrap();
+        assert!(out.stopped_early);
+        assert_eq!(out.records.len(), FIRST_RUNS_ALL_FAILED);
+        assert!(out
+            .stop_reason
+            .unwrap()
+            .contains("first 10 runs all failed"));
+        let summary = std::fs::read_to_string(&files.summary_path).unwrap();
+        assert!(summary.contains("Status,stopped early"), "{summary}");
+        assert!(summary.contains("Stop reason,"), "{summary}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn lhs_stops_after_a_streak_of_failures_only() {
+        // Runs succeed until run 40, then everything fails (a full disk, say).
+        let d = design(2, Mode::Lhs, Some(Samples::Unlimited));
+        let names = vec!["y".to_string()];
+        let out = run_analysis(&d, &names, &AtomicBool::new(false), None, |r| {
+            if r.index < 40 {
+                Ok(vec![r.values[0]])
+            } else {
+                Err("disk full".into())
+            }
+        })
+        .unwrap();
+        assert!(out.stopped_early);
+        assert_eq!(out.records.len(), 40 + MAX_CONSECUTIVE_FAILURES);
+        assert!(out.stop_reason.unwrap().contains("in a row"));
+
+        // Scattered failures never stop a bounded design.
+        let d = design(2, Mode::Lhs, Some(Samples::Count(200)));
+        let out = run_analysis(&d, &names, &AtomicBool::new(false), None, |r| {
+            if r.index % 2 == 1 {
+                Err("diverged".into())
+            } else {
+                Ok(vec![r.values[0]])
+            }
+        })
+        .unwrap();
+        assert!(!out.stopped_early);
+        assert_eq!(out.records.len(), 201);
+    }
+
+    #[test]
+    fn factorial_streaks_after_a_good_base_do_not_stop_it() {
+        // 3^4 = 81 runs; every run after the base fails, which would be a long
+        // streak, but the grid finishes because the base run worked.
+        let d = design(4, Mode::Factorial, None);
+        let names = vec!["y".to_string()];
+        let out = run_analysis(&d, &names, &AtomicBool::new(false), None, |r| {
+            if r.index == 0 {
+                Ok(vec![0.0])
+            } else {
+                Err("diverged".into())
+            }
+        })
+        .unwrap();
+        assert!(!out.stopped_early);
+        assert_eq!(out.records.len(), 81);
+    }
+
+    const PROBE_MODEL: &str = "weather_files: [w.epw]\nsimulation:\n  timesteps_per_hour: TPH\n  \
+        ground_surface_temperatures: [18, GST, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18]\n";
+
+    fn probe(tph: &str, gst: &str) -> Result<(), UncertaintyError> {
+        let yaml = PROBE_MODEL.replace("TPH", tph).replace("GST", gst);
+        let (tree, inputs) = crate::input::parse_model_tree(&yaml).unwrap();
+        check_integer_fields(&tree, &inputs)
+    }
+
+    #[test]
+    fn fractional_range_on_an_integer_field_is_refused_up_front() {
+        let e = probe("!uncertain { value: 4, min: 1, max: 6 }", "18")
+            .unwrap_err()
+            .0;
+        assert!(e.contains("simulation.timesteps_per_hour"), "{e}");
+        assert!(e.contains("integer: true"), "{e}");
+        probe(
+            "!uncertain { value: 4, min: 1, max: 6, integer: true }",
+            "18",
+        )
+        .unwrap();
+        // A float field, inside a sequence, takes fractional samples.
+        probe("4", "!uncertain { value: 18, min: 16, max: 20 }").unwrap();
+        probe("4", "!uncertain { value: 18, min: 17, max: 19 }").unwrap();
+    }
+
+    #[test]
+    fn non_integer_probe_lies_strictly_inside_the_range() {
+        for (a, b) in [(1.0, 3.0), (-2.0, 2.0), (0.0, 1.0), (4.9, 5.1), (2.0, 2.2)] {
+            let p = non_integer_probe(a, b).unwrap();
+            assert!(p > a && p < b && p.fract() != 0.0, "[{a}, {b}] -> {p}");
+        }
     }
 
     #[test]

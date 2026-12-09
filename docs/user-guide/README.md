@@ -1410,7 +1410,7 @@ The analysis compares annual results, so it needs an annual simulation: a model 
 | `min`, `max` | The range the analysis tries. Required; `min < max` and `min ≤ value ≤ max`. |
 | `distribution` | `uniform` (default) between min and max, or `triangular`, peaking at `value`. Used by `lhs`. |
 | `name` | Column name in the results. Default: the nearest named object and the field, e.g. `Heavy Wall.u_factor` or `Wall.layers[1].thickness`. |
-| `integer` | `true` rounds samples to whole numbers, for fields that only take whole numbers. |
+| `integer` | `true` rounds samples to whole numbers, for fields that only take whole numbers. Required on such a field (for example `simulation.timesteps_per_hour`): without it the analysis is refused before the first run. |
 
 Any number can be uncertain, including numbers inside lists (a construction layer's `thickness`, a schedule value) and `autosize`-able fields given a number. A tag inside `parametrics:` or `uncertainty:` is an error, and so is a tag with a key it doesn't know: an analysis never silently drops an input.
 
@@ -1441,7 +1441,7 @@ Every mode starts with the base case as run 0.
 
 Beside the results CSV path (`-o`), as for a plain run:
 
-- **`<stem>_uncertainty_runs.csv`**: one row per run, with its sampled inputs, every annual end use and fuel total [kWh], and unmet heating, cooling and total hours. A row is added as each run finishes. A run that fails is recorded with `failed: <reason>` and the analysis goes on.
+- **`<stem>_uncertainty_runs.csv`**: one row per run, with its sampled inputs, every annual end use and fuel total [kWh], and unmet heating, cooling and total hours. A row is added as each run finishes. A run that fails is recorded with `failed: <reason>` and the analysis goes on, unless runs keep failing: the analysis stops early, with a `Stop reason` in the summary, once its first 10 runs have all failed, or, in `lhs` mode, after 30 failures in a row.
 - **`<stem>_uncertainty_summary.csv`**: the design (mode, seed, inputs and ranges, runs finished, status), then for each output that is non-zero in some run its base value, min, max, mean, standard deviation and 5th / 25th / 50th / 75th / 95th percentiles, then the input rankings for each output. It is rewritten after every run.
 - **`<stem>_uncertainty/run_NNNN.csv`**: each run's hourly results, only with `hourly_csv: true` or `--hourly`.
 
