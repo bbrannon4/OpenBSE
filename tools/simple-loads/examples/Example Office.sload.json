@@ -1,0 +1,1155 @@
+{
+  "format": "openbse-simple-loads",
+  "version": 1,
+  "info": {
+    "name": "Example Office",
+    "buildingType": "Office",
+    "projectNumber": "EX-001",
+    "client": "Example client",
+    "location": "Chicago, IL",
+    "engineer": "",
+    "notes": "Example two-storey office, 120 ft x 60 ft, 13 ft floor-to-floor. Each floor is split into north and south halves; Level 1 has a lobby and Level 2 a conference room. Interior partitions, the Level 1 ceiling and the Level 2 floor are adiabatic. AHU-1 serves Level 1 and AHU-2 serves Level 2, both on the Central Plant.\n\nThe design conditions and ground temperatures are approximate values for Chicago O'Hare, for illustration only. Check them against the ASHRAE Handbook climatic design data before using this as a starting point.",
+    "northAngle": 0,
+    "weatherFile": "",
+    "units": "IP",
+    "groundTemps": "custom",
+    "customGroundTemps": [
+      2,
+      1,
+      2,
+      5,
+      10,
+      15,
+      18,
+      20,
+      18,
+      14,
+      9,
+      4
+    ],
+    "design": {
+      "siteFrom": "manual",
+      "latitude": 41.98,
+      "longitude": -87.9,
+      "elevation": 205,
+      "timeZone": -6,
+      "heatingDb": -21.11111111111111,
+      "coolingDb": 32.77777777777778,
+      "coolingMcwb": 23.333333333333332,
+      "dailyRange": 10,
+      "coolingMonth": 7,
+      "monthly": "peak",
+      "customMonths": [
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        },
+        {
+          "dryBulb": 33.333333333333336,
+          "wetBulb": 23.333333333333332,
+          "dailyRange": 7.777777777777778
+        }
+      ],
+      "roomRh": 50
+    }
+  },
+  "schedules": [
+    {
+      "id": "sch-always-on",
+      "name": "Always On",
+      "def": {
+        "kind": "simple",
+        "startHour": 0,
+        "endHour": 24,
+        "saturday": true,
+        "sunday": true,
+        "onValue": 1,
+        "offValue": 0
+      }
+    },
+    {
+      "id": "sch-operating-hours",
+      "name": "Operating Hours",
+      "def": {
+        "kind": "simple",
+        "startHour": 8,
+        "endHour": 18,
+        "saturday": false,
+        "sunday": false,
+        "onValue": 1,
+        "offValue": 0
+      }
+    },
+    {
+      "id": "sch-lights-plugs",
+      "name": "Lights & Plugs",
+      "def": {
+        "kind": "simple",
+        "startHour": 7,
+        "endHour": 19,
+        "saturday": false,
+        "sunday": false,
+        "onValue": 0.9,
+        "offValue": 0.15
+      }
+    },
+    {
+      "id": "sch-hvac",
+      "name": "HVAC Operation",
+      "def": {
+        "kind": "simple",
+        "startHour": 6,
+        "endHour": 19,
+        "saturday": false,
+        "sunday": false,
+        "onValue": 1,
+        "offValue": 0
+      }
+    },
+    {
+      "id": "sch-office-occ-detailed",
+      "name": "Office Occupancy (detailed)",
+      "def": {
+        "kind": "custom",
+        "weekday": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0.1,
+          0.2,
+          0.95,
+          0.95,
+          0.95,
+          0.95,
+          0.5,
+          0.95,
+          0.95,
+          0.95,
+          0.95,
+          0.3,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.05,
+          0.05
+        ],
+        "saturday": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0.1,
+          0.1,
+          0.3,
+          0.3,
+          0.3,
+          0.3,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.1,
+          0.05,
+          0.05,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "sunday": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    }
+  ],
+  "templates": [
+    {
+      "id": "mwa55bxn-1-349n8x",
+      "name": "Office",
+      "lightingDensity": 6.888902656,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 8.0729328,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 18.58060802884424,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0.0023597372196632184,
+      "oaPerArea": 0.0003048,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    },
+    {
+      "id": "mwa55bxo-2-eiirc6",
+      "name": "Conference",
+      "lightingDensity": 10.440993087999999,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 5.3819552,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 1.8580608028844239,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0.0023597372196632184,
+      "oaPerArea": 0.0003048,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    },
+    {
+      "id": "mwa55bxo-3-vx3jl2",
+      "name": "Corridor / Lobby",
+      "lightingDensity": 4.413203264,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 2.15278208,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 0,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0,
+      "oaPerArea": 0.0003048,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    },
+    {
+      "id": "mwa55bxo-4-lz2hci",
+      "name": "Retail Sales",
+      "lightingDensity": 11.409745024,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 3.2291731199999996,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 6.22450368966282,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0.0035396058294948273,
+      "oaPerArea": 0.0006096,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    },
+    {
+      "id": "mwa55bxo-5-11qqgq",
+      "name": "Classroom",
+      "lightingDensity": 7.642376383999999,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 10.7639104,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 2.6570269481247264,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0.004719474439326437,
+      "oaPerArea": 0.0006096,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    },
+    {
+      "id": "mwa55bxo-6-3pl6yz",
+      "name": "Storage",
+      "lightingDensity": 4.0902859519999994,
+      "lightingSchedule": "sch-lights-plugs",
+      "plugDensity": 1.07639104,
+      "plugSchedule": "sch-lights-plugs",
+      "processDensity": 0,
+      "processSchedule": "sch-always-on",
+      "areaPerPerson": 0,
+      "sensiblePerPerson": 73.2677676102208,
+      "latentPerPerson": 58.614214088176645,
+      "occupancySchedule": "sch-operating-hours",
+      "heatingSetpoint": 21.11111111111111,
+      "coolingSetpoint": 23.88888888888889,
+      "unoccHeatingSetpoint": 15.555555555555555,
+      "unoccCoolingSetpoint": 29.444444444444443,
+      "hvacSchedule": "sch-hvac",
+      "oaPerPerson": 0,
+      "oaPerArea": 0.0003048,
+      "oaAch": 0,
+      "infiltrationMethod": "per_exterior_wall_area",
+      "infiltrationRate": 0.0003048,
+      "infiltrationSchedule": "sch-always-on"
+    }
+  ],
+  "constructions": [
+    {
+      "id": "con-wall-steel",
+      "name": "Steel-framed wall U-0.064",
+      "category": "wall",
+      "uFactor": 0.36340883200000007
+    },
+    {
+      "id": "con-wall-mass",
+      "name": "Masonry wall U-0.090",
+      "category": "wall",
+      "uFactor": 0.5110436700000001
+    },
+    {
+      "id": "con-wall-uninsulated",
+      "name": "Uninsulated wall U-0.35",
+      "category": "wall",
+      "uFactor": 1.9873920500000002
+    },
+    {
+      "id": "con-roof-iad",
+      "name": "Insulation above deck U-0.032",
+      "category": "roof",
+      "uFactor": 0.18170441600000004
+    },
+    {
+      "id": "con-roof-uninsulated",
+      "name": "Uninsulated roof U-0.30",
+      "category": "roof",
+      "uFactor": 1.7034789000000001
+    },
+    {
+      "id": "con-floor-slab",
+      "name": "Slab-on-grade / concrete floor U-0.10",
+      "category": "floor",
+      "uFactor": 0.5678263000000001
+    },
+    {
+      "id": "con-floor-framed",
+      "name": "Insulated framed floor U-0.033",
+      "category": "floor",
+      "uFactor": 0.18738267900000002
+    },
+    {
+      "id": "con-win-double",
+      "name": "Double low-e U-0.36 SHGC-0.38",
+      "category": "window",
+      "uFactor": 2.0441746800000002,
+      "shgc": 0.38
+    },
+    {
+      "id": "con-win-triple",
+      "name": "Triple low-e U-0.25 SHGC-0.25",
+      "category": "window",
+      "uFactor": 1.41956575,
+      "shgc": 0.25
+    },
+    {
+      "id": "con-win-single",
+      "name": "Single clear U-1.04 SHGC-0.82",
+      "category": "window",
+      "uFactor": 5.9053935200000005,
+      "shgc": 0.82
+    }
+  ],
+  "defaultConstructions": {
+    "wall": "con-wall-steel",
+    "roof": "con-roof-iad",
+    "floor": "con-floor-slab",
+    "window": "con-win-double"
+  },
+  "zones": [
+    {
+      "id": "mwa55bxp-f-sh97l4",
+      "name": "L1 Lobby",
+      "templateId": "mwa55bxo-3-vx3jl2",
+      "floorArea": 111.48364817306543,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 1.3333333333333333,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-g-xmsqpv",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 48.30958076406694,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-h-kv9nhl",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-m-1iffbl",
+              "name": "East Wall Glazing",
+              "area": 14.492874229220085,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-i-yp83qk",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 48.30958076406694,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-n-j5swsh",
+              "name": "South Wall Glazing",
+              "area": 28.985748458440163,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-j-lji3dc",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-k-7nr9ya",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 111.48364817306543,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-l-xbf3vm",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 111.48364817306543,
+          "boundary": "ground",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-o-358mub",
+      "name": "L1 South Office",
+      "templateId": "mwa55bxn-1-349n8x",
+      "floorArea": 222.96729634613087,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 2.6666666666666665,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-p-8wcv79",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 96.61916152813389,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-q-b15o8v",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-r-16csz5",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 96.61916152813389,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-v-fnq1tm",
+              "name": "South Wall Glazing",
+              "area": 38.64766461125356,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-s-j0qb8p",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-w-qnizrz",
+              "name": "West Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-t-q4p5ad",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 222.96729634613087,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-u-umxwzd",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 222.96729634613087,
+          "boundary": "ground",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-x-xt53k2",
+      "name": "L1 North Office",
+      "templateId": "mwa55bxn-1-349n8x",
+      "floorArea": 250.8382083893972,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 3,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-y-ou8rc6",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 108.69655671915062,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-14-4rp4ys",
+              "name": "North Wall Glazing",
+              "area": 32.608967015745186,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-z-fl3vtn",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-15-96qdzn",
+              "name": "East Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-10-pz9msc",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 108.69655671915062,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-11-teowxc",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-12-1shqy7",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 250.8382083893972,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-13-vc7lqo",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 250.8382083893972,
+          "boundary": "ground",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-16-mbafzn",
+      "name": "L1 Conference",
+      "templateId": "mwa55bxo-2-eiirc6",
+      "floorArea": 83.61273612979907,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 1,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-17-47k0oo",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1d-zt92zx",
+              "name": "North Wall Glazing",
+              "area": 10.869655671915062,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-18-p7qu44",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-19-v1esn2",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1a-84uoqk",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1e-xvf8n1",
+              "name": "West Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1b-dkew15",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 83.61273612979907,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1c-tcfkq3",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 83.61273612979907,
+          "boundary": "ground",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-1f-u2dbwi",
+      "name": "L2 South Office",
+      "templateId": "mwa55bxn-1-349n8x",
+      "floorArea": 334.4509445191963,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 4,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-1g-ycl0ig",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 144.92874229220084,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1h-y7z46e",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1m-8srz45",
+              "name": "East Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1i-ik40au",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 144.92874229220084,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1n-cbbok6",
+              "name": "South Wall Glazing",
+              "area": 57.97149691688034,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1j-jsrf27",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1o-sd3lp2",
+              "name": "West Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1k-qtpexs",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 334.4509445191963,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1l-v2ymsz",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 334.4509445191963,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-1p-m6lbxe",
+      "name": "L2 North Office",
+      "templateId": "mwa55bxn-1-349n8x",
+      "floorArea": 250.8382083893972,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 3,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-1q-zab9l7",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 108.69655671915062,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1w-fy6p0o",
+              "name": "North Wall Glazing",
+              "area": 32.608967015745186,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1r-rufjlx",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-1x-8b7f8u",
+              "name": "East Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-1s-49cadc",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 108.69655671915062,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1t-dq5mv8",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1u-um3xpq",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 250.8382083893972,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-1v-85ropn",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 250.8382083893972,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    },
+    {
+      "id": "mwa55bxp-1y-2j2bkz",
+      "name": "L2 Conference",
+      "templateId": "mwa55bxo-2-eiirc6",
+      "floorArea": 83.61273612979907,
+      "ceilingHeight": 3.9623999939771517,
+      "aspectRatio": 1,
+      "conditioned": true,
+      "constructions": {},
+      "surfaces": [
+        {
+          "id": "mwa55bxp-1z-88y8h2",
+          "name": "North Wall",
+          "type": "wall",
+          "azimuth": 0,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-25-2h5mju",
+              "name": "North Wall Glazing",
+              "area": 10.869655671915062,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-20-h5z4ry",
+          "name": "East Wall",
+          "type": "wall",
+          "azimuth": 90,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-21-jj85a7",
+          "name": "South Wall",
+          "type": "wall",
+          "azimuth": 180,
+          "area": 36.23218557305021,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-22-zf1kz5",
+          "name": "West Wall",
+          "type": "wall",
+          "azimuth": 270,
+          "area": 36.23218557305021,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": [
+            {
+              "id": "mwa55bxp-26-idu7pc",
+              "name": "West Wall Glazing",
+              "area": 9.058046393262552,
+              "constructionId": ""
+            }
+          ]
+        },
+        {
+          "id": "mwa55bxp-23-yx6okk",
+          "name": "Roof",
+          "type": "roof",
+          "azimuth": 0,
+          "area": 83.61273612979907,
+          "boundary": "outdoor",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        },
+        {
+          "id": "mwa55bxp-24-sqbjgh",
+          "name": "Floor",
+          "type": "floor",
+          "azimuth": 0,
+          "area": 83.61273612979907,
+          "boundary": "adiabatic",
+          "constructionId": "",
+          "auto": true,
+          "windows": []
+        }
+      ]
+    }
+  ],
+  "systems": [
+    {
+      "id": "mwa55bxp-27-ge9mzp",
+      "name": "AHU-1",
+      "zoneIds": [
+        "mwa55bxp-f-sh97l4",
+        "mwa55bxp-o-358mub",
+        "mwa55bxp-x-xt53k2",
+        "mwa55bxp-16-mbafzn"
+      ],
+      "plant": "Central Plant",
+      "diversity": {
+        "people": 0.9,
+        "lighting": 1,
+        "equipment": 0.9
+      }
+    },
+    {
+      "id": "mwa55bxp-28-fxnhtv",
+      "name": "AHU-2",
+      "zoneIds": [
+        "mwa55bxp-1f-u2dbwi",
+        "mwa55bxp-1p-m6lbxe",
+        "mwa55bxp-1y-2j2bkz"
+      ],
+      "plant": "Central Plant",
+      "diversity": {
+        "people": 0.9,
+        "lighting": 1,
+        "equipment": 0.9
+      }
+    }
+  ]
+}

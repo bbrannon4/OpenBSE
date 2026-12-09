@@ -25,7 +25,7 @@ env_logger.workspace = true
 log.workspace = true
 anyhow = "1"
 ctrlc = "3"
+serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 
 [dev-dependencies]
-serde_json = "1"

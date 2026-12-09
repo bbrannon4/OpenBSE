@@ -4,13 +4,22 @@
   "title": "OpenBSE Input Schema",
   "description": "Complete schema definition for OpenBSE YAML input files. Analogous to the EnergyPlus IDD — defines every class, field, type, allowed values, units, and defaults. Use this to build editors, validators, and programmatic interfaces.",
   "type": "object",
-  "required": ["simulation", "weather_files"],
+  "required": ["simulation"],
   "properties": {
     "simulation": { "$ref": "#/$defs/SimulationSettings" },
     "weather_files": {
       "type": "array",
       "items": { "type": "string" },
-      "description": "Weather file paths (EPW or CSV). Supports multiple for multi-year runs."
+      "default": [],
+      "description": "Weather file paths (EPW or CSV). Supports multiple for multi-year runs. Required for annual runs; optional for run_mode: design_loads (location and monthly cooling pattern only)."
+    },
+    "site": {
+      "$ref": "#/$defs/Site",
+      "description": "Site location. Overrides the weather-file header; required for design_loads runs without a weather file."
+    },
+    "design_loads": {
+      "$ref": "#/$defs/DesignLoads",
+      "description": "ASHRAE design-condition loads, used when simulation.run_mode is design_loads."
     },
     "design_days": {
       "type": "array",
@@ -271,16 +280,16 @@
         "outside_convection_algorithm": { "type": "string", "enum": ["doe2", "tarp"], "default": "doe2", "description": "Outside face convection model, as EnergyPlus SurfaceConvectionAlgorithm:Outside. 'doe2' (default, as E+): TARP natural plus MoWiTT forced convection scaled by roughness. 'tarp': TARP natural plus Sparrow's finite-plate forced convection, 2.537 Rf sqrt(P V / A) windward and half that leeward, from the gross area and perimeter of the surface (its parent's for a window or door)." },
         "shading_calculation": { "type": "string", "enum": ["basic", "detailed"], "default": "detailed", "description": "Shading mode. 'detailed' (default) computes geometric shadows, as EnergyPlus always does. 'basic' treats every surface as fully sunlit and ignores all shading geometry." },
         "infiltration_interaction": { "type": "string", "enum": ["basic", "ashrae_combined"], "default": "basic", "description": "How infiltration combines with exhaust. 'ashrae_combined' uses sqrt(infil^2 + exhaust^2)." },
+        "ground_surface_temperatures": {
+          "oneOf": [
+            { "type": "array", "items": { "type": "number" }, "minItems": 12, "maxItems": 12 },
+            { "type": "string", "enum": ["weather_file"] }
+          ],
+          "default": [18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18],
+          "description": "Ground temperatures [°C] seen by surfaces with boundary 'ground': 12 monthly values (Jan–Dec), or 'weather_file' to use the shallowest monthly profile in the EPW header (Kusuda model if the file has none). Default 18 °C all year, matching EnergyPlus."
+        },
         "solar_distribution": { "type": "string", "enum": ["full_exterior", "full_interior_and_exterior"], "default": "full_exterior", "description": "Interior solar distribution method." },
         "airflow_network": { "$ref": "#/$defs/AirflowNetworkConfig" },
-        "ground_surface_temperatures": {
-          "type": "array",
-          "items": { "type": "number" },
-          "minItems": 12,
-          "maxItems": 12,
-          "default": [18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18],
-          "description": "Monthly ground surface temperatures [C], January through December, for surfaces with `boundary: ground`. Matches EnergyPlus Site:GroundTemperature:BuildingSurface."
-        },
         "heating_sizing_factor": { "type": "number", "default": 1.25, "description": "Heating sizing factor applied to zone design loads and airflows (EnergyPlus Sizing:Parameters). 1.25 = 25% safety margin." },
         "cooling_sizing_factor": { "type": "number", "default": 1.15, "description": "Cooling sizing factor applied to zone design loads and airflows (EnergyPlus Sizing:Parameters). 1.15 = 15% safety margin." },
         "unmet_heating_tolerance": { "type": "number", "default": 0.2, "minimum": 0, "description": "How far below its heating setpoint a conditioned zone must be to count as unmet [K] (EnergyPlus OutputControl:ReportingTolerances, Tolerance for Time Heating Setpoint Not Met)." },
@@ -311,7 +320,85 @@
             "end": { "type": "string", "description": "End date, in the same forms as start." }
           }
         },
-        "run_parametrics": { "type": "boolean", "default": true, "description": "Whether to execute parametric runs defined in the parametrics section. Set to false to run the base model only without deleting parametric definitions." }
+        "run_parametrics": { "type": "boolean", "default": true, "description": "Whether to execute parametric runs defined in the parametrics section. Set to false to run the base model only without deleting parametric definitions." },
+        "run_mode": { "type": "string", "enum": ["annual", "design_loads"], "default": "annual", "description": "annual: run the time-series simulation. design_loads: run only ASHRAE design-condition zone/system/plant loads (see design_loads) and write <stem>_design_loads.json." }
+      }
+    },
+
+    "Site": {
+      "type": "object",
+      "required": ["latitude", "longitude", "time_zone"],
+      "properties": {
+        "latitude": { "type": "number", "description": "Latitude [°, north positive]." },
+        "longitude": { "type": "number", "description": "Longitude [°, east positive]." },
+        "elevation": { "type": "number", "default": 0, "description": "Elevation [m]; sets the design air pressure." },
+        "time_zone": { "type": "number", "description": "Hours from UTC (e.g. -5 for US Eastern)." }
+      }
+    },
+
+    "DesignLoads": {
+      "type": "object",
+      "description": "Design-condition loads. Heating: steady state at the heating dry-bulb with no sun or internal gains. Cooling: one clear-sky design day per month using the ASHRAE Fundamentals 2017 Ch. 14 Table 6 dry-bulb profile and constant mean-coincident wet-bulb humidity, with scheduled weekday gains. Zones are held at their occupied setpoints; ventilation is added at system level.",
+      "required": ["heating", "cooling"],
+      "properties": {
+        "heating": {
+          "type": "object",
+          "required": ["dry_bulb"],
+          "properties": {
+            "dry_bulb": { "type": "number", "description": "Heating design dry-bulb [°C] (e.g. 99.6 %)." },
+            "wind_speed": { "type": "number", "default": 6.7, "description": "[m/s]" },
+            "month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Month for ground temperatures (default January, July in the southern hemisphere)." }
+          }
+        },
+        "cooling": {
+          "type": "object",
+          "required": ["dry_bulb", "wet_bulb"],
+          "properties": {
+            "dry_bulb": { "type": "number", "description": "Peak cooling design dry-bulb [°C] (e.g. 0.4 %)." },
+            "wet_bulb": { "type": "number", "description": "Mean coincident wet-bulb [°C]." },
+            "daily_range": { "type": "number", "default": 10, "description": "Dry-bulb daily range [K]." },
+            "month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Peak month (default July, January in the southern hemisphere)." },
+            "wind_speed": { "type": "number", "default": 3.4, "description": "[m/s]" },
+            "monthly_from_weather": { "type": "boolean", "default": true, "description": "With a weather file, derive the other months by shifting its monthly 99.6 % dry-bulb, coincident wet-bulb and daily range to match the entered peak." },
+            "months": {
+              "type": "array",
+              "description": "Explicit monthly design conditions; used as-is when given.",
+              "items": {
+                "type": "object",
+                "required": ["month", "dry_bulb", "wet_bulb"],
+                "properties": {
+                  "month": { "type": "integer", "minimum": 1, "maximum": 12 },
+                  "dry_bulb": { "type": "number" },
+                  "wet_bulb": { "type": "number" },
+                  "daily_range": { "type": "number" }
+                }
+              }
+            }
+          }
+        },
+        "room_relative_humidity": { "type": "number", "default": 50, "description": "Room RH at the cooling setpoint for latent loads [%]." },
+        "systems": {
+          "type": "array",
+          "description": "Zone groupings for coincident system loads. Empty: one system with all conditioned zones.",
+          "items": {
+            "type": "object",
+            "required": ["name", "zones"],
+            "properties": {
+              "name": { "type": "string" },
+              "zones": { "type": "array", "items": { "type": "string" } },
+              "plant": { "type": "string", "description": "Systems sharing a plant name are summed coincidentally." },
+              "diversity": {
+                "type": "object",
+                "description": "Fractions applied to design internal gains for the system and plant loads.",
+                "properties": {
+                  "people": { "type": "number", "default": 1 },
+                  "lighting": { "type": "number", "default": 1 },
+                  "equipment": { "type": "number", "default": 1 }
+                }
+              }
+            }
+          }
+        }
       }
     },
 
@@ -1502,7 +1589,8 @@
         "end_month": { "type": "integer", "minimum": 1, "maximum": 12, "description": "Optional date-range end month." },
         "end_day": { "type": "integer", "minimum": 1, "maximum": 31, "description": "Optional date-range end day." },
         "heating_setpoint_end": { "type": "number", "description": "Heating setpoint at the end of the window [C]. When given, the heating setpoint ramps linearly from heating_setpoint at the window's start to this value at its end, read at the end of each timestep. Hours are hour-ending: a window from hour 8 to hour 8 runs 07:00-08:00." },
-        "cooling_setpoint_end": { "type": "number", "description": "Cooling setpoint at the end of the window [C], ramping as heating_setpoint_end does." }
+        "cooling_setpoint_end": { "type": "number", "description": "Cooling setpoint at the end of the window [C], ramping as heating_setpoint_end does." },
+        "days": { "$ref": "#/$defs/DayFilterList" }
       }
     },
 
@@ -2309,7 +2397,8 @@
               "flow_rate": { "type": "number", "default": 0, "description": "Ventilation flow rate [m3/s]." },
               "ach_rate": { "type": "number", "default": 0, "x-aliases": ["air_changes_per_hour"], "description": "Ventilation rate [ACH]." },
               "min_indoor_temp": { "type": "number", "description": "Only ventilate when zone temperature exceeds this [C]." },
-              "outdoor_temp_must_be_lower": { "type": "boolean", "description": "Only ventilate when outdoor is cooler than indoor." }
+              "outdoor_temp_must_be_lower": { "type": "boolean", "description": "Only ventilate when outdoor is cooler than indoor." },
+              "days": { "$ref": "#/$defs/DayFilterList" }
             }
           }
         },
@@ -2695,8 +2784,22 @@
         "per_area": { "type": "number", "description": "Per-area ventilation rate [m3/s per m2]." },
         "combining_method": { "$ref": "#/$defs/VentilationCombiningMethod" },
         "min_indoor_temp": { "type": "number", "description": "Minimum indoor temperature for ventilation [C]." },
-        "outdoor_temp_must_be_lower": { "type": "boolean", "description": "Only ventilate when outdoor is cooler than indoor." }
+        "outdoor_temp_must_be_lower": { "type": "boolean", "description": "Only ventilate when outdoor is cooler than indoor." },
+        "days": { "$ref": "#/$defs/DayFilterList" }
       }
+    },
+
+    "DayFilter": {
+      "type": "string",
+      "enum": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "weekday", "weekend", "holiday"],
+      "description": "Day-of-week filter. Holidays (simulation.holidays) match only 'holiday'."
+    },
+
+    "DayFilterList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/DayFilter" },
+      "default": [],
+      "description": "Days an hourly entry applies on. Empty applies every day, including holidays."
     },
 
     "ExhaustFan": {
@@ -2757,7 +2860,8 @@
         "thermostat_schedule": {
           "type": "array",
           "items": { "$ref": "#/$defs/ThermostatScheduleEntry" },
-          "description": "Time-of-day setpoint changes (e.g. ASHRAE 140 Case 640 night setback)."
+          "default": [],
+          "description": "Time-of-day / day-of-week setpoint overrides (e.g. occupied hours on weekdays)."
         }
       }
     },

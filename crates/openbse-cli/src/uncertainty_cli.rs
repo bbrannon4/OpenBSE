@@ -130,7 +130,7 @@ pub(crate) fn run(
             // The annual end uses come from the summary report; it changes no physics.
             model.summary_report = true;
             model.parametrics = None;
-            let out = simulate_model(ctx, false, model)?;
+            let out = simulate_model(ctx, Some(&run.name()), model)?;
             if design.hourly_csv {
                 let path = hourly_dir.join(format!("{}.csv", run.name()));
                 write_csv(&out.results, &path)

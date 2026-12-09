@@ -98,6 +98,9 @@
       "max_unmet_heating_hours": 820,
       "max_unmet_heating_hours_reason": "744 h measured building-wide, about 10% margin: all in the Conference Room, which has its own thermostat but no zone control on the PSZ that East Office controls, and gets its design share of the air (0.20 of 1.05 kg/s, E+ terminal maximum flows, #389). Recorded on #328."
     },
+    "examples/uncertainty_analysis.yaml": {
+      "tier": "fast"
+    },
     "examples/vav_a205_fan_and_chiller.yaml": {
       "tier": "fast"
     },

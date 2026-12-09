@@ -1522,6 +1522,12 @@ fn main() -> Result<()> {
 
     // ── 1a. Uncertainty analysis (`openbse uncertainty`) ──────────────────
     if let Some(analysis) = analysis {
+        if model.simulation.run_mode == openbse_io::input::RunMode::DesignLoads {
+            anyhow::bail!(
+                "Uncertainty analysis compares annual results; it can't run a model with \
+                 `run_mode: design_loads`"
+            );
+        }
         if model.parametrics.is_some() {
             warn!("Uncertainty analysis ignores the `parametrics:` section");
         }
@@ -1548,7 +1554,7 @@ fn main() -> Result<()> {
     }
 
     if parametric_runs.is_empty() {
-        simulate_model(&ctx, true, model)?;
+        simulate_model(&ctx, None, model)?;
     } else {
         info!("Parametric mode: {} runs defined", parametric_runs.len());
         drop(model);
@@ -1573,9 +1579,13 @@ fn main() -> Result<()> {
 
             // One hourly CSV per run, written as it finishes and then dropped,
             // so memory doesn't grow with the number of runs.
-            let output = simulate_model(&ctx, false, run_model)?;
+            let design_loads =
+                run_model.simulation.run_mode == openbse_io::input::RunMode::DesignLoads;
+            let output = simulate_model(&ctx, Some(&run.name), run_model)?;
             let run_csv = output_dir.join(format!("{}_{}_results.csv", input_stem, run.name));
-            if output.results.is_empty() {
+            if design_loads {
+                // The run wrote its design-loads JSON; there is no annual CSV.
+            } else if output.results.is_empty() {
                 warn!("Run '{}' produced no results", run.name);
             } else {
                 write_csv(&output.results, &run_csv).with_context(|| {
@@ -1611,13 +1621,16 @@ pub(crate) struct RunOutput {
 }
 
 /// Simulate one model: standards, validation, sizing, the annual run and, in
-/// single-run mode, the result files. Parametric and uncertainty runs write
-/// their own result files from the returned output.
+/// single-run mode (`run_name` is `None`), the result files. Parametric and
+/// uncertainty runs write their own result files from the returned output.
+/// In `run_mode: design_loads` the model's design loads are written instead
+/// and the output is empty.
 pub(crate) fn simulate_model(
     ctx: &RunContext,
-    single_run_mode: bool,
+    run_name: Option<&str>,
     mut model: openbse_io::input::ModelInput,
 ) -> Result<RunOutput> {
+    let single_run_mode = run_name.is_none();
     let output_dir: &Path = ctx.output_dir;
     let input_stem: &str = ctx.input_stem;
 
@@ -1672,6 +1685,18 @@ pub(crate) fn simulate_model(
         );
     }
 
+    // ── 1c. Design-condition loads (no annual simulation) ─────────────────
+    if model.simulation.run_mode == openbse_io::input::RunMode::DesignLoads {
+        let suffix = run_name.map(|n| format!("_{n}")).unwrap_or_default();
+        let input_dir = ctx.input.parent().unwrap_or_else(|| Path::new("."));
+        let out = input_dir.join(format!("{}{}_design_loads.json", input_stem, suffix));
+        run_design_loads_mode(ctx, &model, &out)?;
+        return Ok(RunOutput {
+            results: Vec::new(),
+            summary: None,
+        });
+    }
+
     // ── 2. Load weather data ────────────────────────────────────────────────
     // CLI -w flag overrides weather_files in YAML; YAML is the fallback.
     let weather_path = if let Some(wp) = ctx.weather {
@@ -1698,8 +1723,25 @@ pub(crate) fn simulate_model(
 
     // ── 3. Build simulation components ──────────────────────────────────────
     let model_dir = ctx.input.parent();
-    let mut graph =
-        build_graph_with_base(&model, model_dir).context("Failed to build simulation graph")?;
+    // Ducts read monthly ground temperatures when built, so a
+    // `weather_file` source is swapped for the EPW profile while building.
+    let ground_setting = match (
+        &model.simulation.ground_surface_temperatures,
+        weather_data.shallowest_ground_temps(),
+    ) {
+        (openbse_io::input::GroundSurfaceTemperatures::Source(_), Some(gt)) => {
+            Some(std::mem::replace(
+                &mut model.simulation.ground_surface_temperatures,
+                openbse_io::input::GroundSurfaceTemperatures::Monthly(gt.monthly_temps.to_vec()),
+            ))
+        }
+        _ => None,
+    };
+    let graph = build_graph_with_base(&model, model_dir);
+    if let Some(setting) = ground_setting {
+        model.simulation.ground_surface_temperatures = setting;
+    }
+    let mut graph = graph.context("Failed to build simulation graph")?;
     info!("Graph built: {} components", graph.component_count());
 
     let mut controllers = build_controllers(&model);
@@ -1724,23 +1766,50 @@ pub(crate) fn simulate_model(
     //
     // Priority:
     //   1. YAML-specified `ground_surface_temperatures` (12 monthly values)
-    //   2. Default: 18°C constant (matches E+ BuildingSurface default)
+    //   2. `ground_surface_temperatures: weather_file` — shallowest EPW header
+    //      profile, falling back to the Kusuda model if the file has none
+    //   3. Default: 18°C constant (matches E+ BuildingSurface default)
     if let Some(ref mut env) = envelope {
         let mut ground_temp =
             openbse_envelope::GroundTempModel::from_weather_hours(&weather_data.hours);
 
-        // YAML-specified ground surface temperatures (or E+ default of 18°C);
-        // validation has checked there are twelve.
-        let gt_monthly = &model.simulation.ground_surface_temperatures;
-        let mut temps = [0.0_f64; 12];
-        temps.copy_from_slice(gt_monthly);
-        ground_temp.monthly_temps = Some(temps);
-        info!(
-            "Ground temp: using YAML monthly temps (Jan={:.1}°C, Jul={:.1}°C, mean={:.1}°C)",
-            temps[0],
-            temps[6],
-            temps.iter().sum::<f64>() / 12.0,
-        );
+        use openbse_io::input::{GroundSurfaceTempSource, GroundSurfaceTemperatures};
+        match (
+            &model.simulation.ground_surface_temperatures,
+            weather_data.shallowest_ground_temps(),
+        ) {
+            (GroundSurfaceTemperatures::Monthly(gt_monthly), _) if gt_monthly.len() == 12 => {
+                let mut temps = [0.0_f64; 12];
+                temps.copy_from_slice(gt_monthly);
+                ground_temp.monthly_temps = Some(temps);
+                info!(
+                        "Ground temp: using YAML monthly temps (Jan={:.1}°C, Jul={:.1}°C, mean={:.1}°C)",
+                        temps[0],
+                        temps[6],
+                        temps.iter().sum::<f64>() / 12.0,
+                    );
+            }
+            (GroundSurfaceTemperatures::Source(GroundSurfaceTempSource::WeatherFile), Some(gt)) => {
+                let temps = gt.monthly_temps;
+                ground_temp.monthly_temps = Some(temps);
+                info!(
+                        "Ground temp: using weather file temps at {:.1}m (Jan={:.1}°C, Jul={:.1}°C, mean={:.1}°C)",
+                        gt.depth,
+                        temps[0],
+                        temps[6],
+                        temps.iter().sum::<f64>() / 12.0,
+                    );
+            }
+            (source, _) => {
+                if matches!(source, GroundSurfaceTemperatures::Source(_)) {
+                    warn!("Ground temp: weather file has no ground temperatures");
+                }
+                info!(
+                        "Ground temp: Kusuda model at {:.1}m depth (mean={:.1}°C, amplitude={:.1}°C, phase=day {:.0})",
+                        ground_temp.depth, ground_temp.t_mean, ground_temp.amplitude, ground_temp.phase_day
+                    );
+            }
+        }
 
         env.ground_temp_model = Some(ground_temp);
         env.jan1_dow = weather_data.start_day_of_week;
@@ -1798,13 +1867,7 @@ pub(crate) fn simulate_model(
 
         // Find the shallowest EPW ground temperature profile (typically 0.5 m)
         let epw_monthly: Option<[f64; 12]> = weather_data
-            .ground_temperatures
-            .iter()
-            .min_by(|a, b| {
-                a.depth
-                    .partial_cmp(&b.depth)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            .shallowest_ground_temps()
             .map(|gt| gt.monthly_temps);
 
         for al in &model.air_loops {
@@ -3782,7 +3845,7 @@ pub(crate) fn simulate_model(
                         &zone_sp_schedule,
                         hour,
                         ctx.timestep.hour_fraction(),
-                        doy,
+                        (doy, dow),
                         &|name| env.schedule_manager.value_doy(name, hour, dow, doy),
                     );
                     let (zone_heating_setpoints, zone_cooling_setpoints) =
@@ -5186,6 +5249,7 @@ pub(crate) fn simulate_model(
                     }
                 }
                 let afn_active = env.airflow_network.is_some();
+                let snapshot_dow = env.schedule_day_type(month, day);
 
                 for zone in &env.zones {
                     let name = zone.input.name.clone();
@@ -5268,12 +5332,12 @@ pub(crate) fn simulate_model(
                         &zone_sp_schedule,
                         hour,
                         ctx.timestep.hour_fraction(),
-                        ctx.timestep.day_of_year(),
+                        (ctx.timestep.day_of_year(), snapshot_dow),
                         &|n| {
                             env.schedule_manager.value_doy(
                                 n,
                                 hour,
-                                env.schedule_day_type(month, day),
+                                snapshot_dow,
                                 ctx.timestep.day_of_year(),
                             )
                         },
@@ -8337,6 +8401,103 @@ fn stop_on_severe(
     )
 }
 
+/// `run_mode: design_loads` — ASHRAE design-condition zone/system/plant loads.
+/// A weather file is optional (location and monthly patterns only).
+fn run_design_loads_mode(
+    ctx: &RunContext,
+    model: &openbse_io::input::ModelInput,
+    out_path: &Path,
+) -> Result<()> {
+    use openbse_io::input::GroundSurfaceTemperatures;
+    use openbse_io::loads::{run_design_loads, SiteInput};
+
+    let weather_path = ctx.weather.map(Path::to_path_buf).or_else(|| {
+        model
+            .weather_files
+            .first()
+            .filter(|w| !w.trim().is_empty())
+            .map(|w| resolve_path(ctx.input, w))
+    });
+    let weather = match weather_path {
+        Some(p) => {
+            info!("Loading weather file: {}", p.display());
+            Some(
+                read_weather_file(&p)
+                    .with_context(|| format!("Failed to read weather file {}", p.display()))?,
+            )
+        }
+        None => None,
+    };
+
+    let site = match (&model.site, &weather) {
+        (Some(s), _) => s.clone(),
+        (None, Some(w)) => SiteInput {
+            latitude: w.location.latitude,
+            longitude: w.location.longitude,
+            elevation: w.location.elevation,
+            time_zone: w.location.time_zone,
+        },
+        (None, None) => anyhow::bail!(
+            "Design loads need a location: add a `site:` section (latitude, longitude, time_zone) or a weather file"
+        ),
+    };
+
+    let mut env = build_envelope(
+        model,
+        site.latitude,
+        site.longitude,
+        site.time_zone,
+        site.elevation,
+    )
+    .context("Design loads need zones and surfaces")?;
+
+    let mut ground = match &weather {
+        Some(w) => openbse_envelope::GroundTempModel::from_weather_hours(&w.hours),
+        None => openbse_envelope::GroundTempModel::default(),
+    };
+    match (
+        &model.simulation.ground_surface_temperatures,
+        weather.as_ref().and_then(|w| w.shallowest_ground_temps()),
+    ) {
+        (GroundSurfaceTemperatures::Monthly(m), _) if m.len() == 12 => {
+            let mut t = [0.0; 12];
+            t.copy_from_slice(m);
+            ground.monthly_temps = Some(t);
+        }
+        (GroundSurfaceTemperatures::Source(_), Some(gt)) => {
+            ground.monthly_temps = Some(gt.monthly_temps);
+        }
+        _ if weather.is_none() => warn!(
+            "Ground temp: no weather file or monthly values — using a default {:.0}°C mean",
+            ground.t_mean
+        ),
+        _ => {}
+    }
+    env.ground_temp_model = Some(ground);
+
+    let tph = model.simulation.timesteps_per_hour.max(1);
+    env.initialize(3600.0 / tph as f64)
+        .map_err(|e| anyhow::anyhow!("Failed to initialize envelope: {}", e))?;
+
+    let start = std::time::Instant::now();
+    let results = run_design_loads(model, &env, weather.as_ref(), &site)
+        .map_err(|e| anyhow::anyhow!("Design loads failed: {}", e))?;
+    for w in &results.warnings {
+        warn!("{}", w);
+    }
+    std::fs::write(out_path, serde_json::to_string_pretty(&results)?)
+        .with_context(|| format!("Failed to write {}", out_path.display()))?;
+    info!(
+        "Design loads complete in {:.1}s: {} zones, {} systems, {} plants → {}",
+        start.elapsed().as_secs_f64(),
+        results.zones.len(),
+        results.systems.len(),
+        results.plants.len(),
+        out_path.display()
+    );
+    Ok(())
+}
+
 fn resolve_path(input_file: &Path, relative_path: &str) -> PathBuf {
     if Path::new(relative_path).is_absolute() {
         PathBuf::from(relative_path)
@@ -8370,13 +8531,17 @@ impl ZoneSetpointSchedules {
         zone: &str,
         hour: u32,
         hour_fraction: f64,
-        day_of_year: u32,
+        (day_of_year, day_of_week): (u32, u32),
         read: &dyn Fn(&str) -> Option<f64>,
     ) -> (Option<f64>, Option<f64>) {
         let (mut heat, mut cool) = self
             .entries
             .get(zone)
-            .and_then(|entries| entries.iter().find(|e| e.applies(hour, day_of_year)))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|e| e.applies(hour, day_of_year, day_of_week))
+            })
             .map_or((None, None), |e| {
                 let (h, c) = e.setpoints_at(hour, hour_fraction);
                 (Some(h), Some(c))
@@ -8399,7 +8564,7 @@ fn scheduled_setpoints(
     schedules: &ZoneSetpointSchedules,
     hour: u32,
     hour_fraction: f64,
-    day_of_year: u32,
+    day: (u32, u32),
     read: &dyn Fn(&str) -> Option<f64>,
 ) -> Option<(HashMap<String, f64>, HashMap<String, f64>)> {
     if schedules.is_empty() {
@@ -8413,7 +8578,7 @@ fn scheduled_setpoints(
         .chain(schedules.named.keys())
         .collect();
     for zone in zones {
-        let (h, c) = schedules.at(zone, hour, hour_fraction, day_of_year, read);
+        let (h, c) = schedules.at(zone, hour, hour_fraction, day, read);
         if let Some(h) = h {
             heat.insert(zone.clone(), h);
         }
@@ -8435,10 +8600,10 @@ fn controlled_setpoints(
     schedules: &ZoneSetpointSchedules,
     hour: u32,
     hour_fraction: f64,
-    day_of_year: u32,
+    day: (u32, u32),
     read: &dyn Fn(&str) -> Option<f64>,
 ) -> Option<(f64, f64)> {
-    let (h, c) = schedules.at(zone, hour, hour_fraction, day_of_year, read);
+    let (h, c) = schedules.at(zone, hour, hour_fraction, day, read);
     let heat = h.or_else(|| heat_base.get(zone).copied());
     let cool = c.or_else(|| cool_base.get(zone).copied());
     if heat.is_none() && cool.is_none() {
@@ -8481,12 +8646,12 @@ mod tests {
         let none = ZoneSetpointSchedules::default();
         // #291: a thermostat at 21/25 was compared with the 20/27 fallback.
         assert_eq!(
-            controlled_setpoints("Z", &heat, &cool, &none, 12, 1.0, 100, &|_| None),
+            controlled_setpoints("Z", &heat, &cool, &none, 12, 1.0, (100, 1), &|_| None),
             Some((21.0, 25.0))
         );
         // A zone with no control isn't compared at all.
         assert_eq!(
-            controlled_setpoints("Y", &heat, &cool, &none, 12, 1.0, 100, &|_| None),
+            controlled_setpoints("Y", &heat, &cool, &none, 12, 1.0, (100, 1), &|_| None),
             None
         );
     }
@@ -8504,11 +8669,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            controlled_setpoints("Z", &heat, &cool, &sched, 3, 1.0, 100, &|_| None),
+            controlled_setpoints("Z", &heat, &cool, &sched, 3, 1.0, (100, 1), &|_| None),
             Some((15.0, 30.0))
         );
         assert_eq!(
-            controlled_setpoints("Z", &heat, &cool, &sched, 12, 1.0, 100, &|_| None),
+            controlled_setpoints("Z", &heat, &cool, &sched, 12, 1.0, (100, 1), &|_| None),
             Some((21.0, 25.0))
         );
     }
@@ -8533,18 +8698,19 @@ mod tests {
                     end_day: None,
                     heating_setpoint_end: None,
                     cooling_setpoint_end: None,
+                    days: vec![],
                 }],
             )]),
             ..Default::default()
         };
         let none = &|_: &str| None;
-        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 3, 1.0, 10, none).unwrap();
+        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 3, 1.0, (10, 1), none).unwrap();
         assert_eq!((h["A"], c["A"]), (15.0, 30.0));
         assert_eq!((h["B"], c["B"]), (21.0, 25.0));
-        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 12, 1.0, 10, none).unwrap();
+        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 12, 1.0, (10, 1), none).unwrap();
         assert_eq!((h["A"], c["A"]), (20.0, 26.0));
         let empty = ZoneSetpointSchedules::default();
-        assert!(scheduled_setpoints(&heat, &cool, &empty, 3, 1.0, 10, none).is_none());
+        assert!(scheduled_setpoints(&heat, &cool, &empty, 3, 1.0, (10, 1), none).is_none());
     }
 
     /// A named setpoint schedule sets its side of the zone's setpoints and
@@ -8558,10 +8724,10 @@ mod tests {
             ..Default::default()
         };
         let read = &|name: &str| (name == "HTG").then_some(15.6);
-        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 3, 1.0, 10, read).unwrap();
+        let (h, c) = scheduled_setpoints(&heat, &cool, &schedules, 3, 1.0, (10, 1), read).unwrap();
         assert_eq!((h["A"], c["A"]), (15.6, 24.0));
         assert_eq!(
-            controlled_setpoints("A", &heat, &cool, &schedules, 3, 1.0, 10, read),
+            controlled_setpoints("A", &heat, &cool, &schedules, 3, 1.0, (10, 1), read),
             Some((15.6, 24.0))
         );
     }

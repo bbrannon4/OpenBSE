@@ -231,6 +231,16 @@ impl WeatherData {
         let (lo, hi) = means.fold((f64::MAX, f64::MIN), |(l, h), m| (l.min(m), h.max(m)));
         (annual, hi - lo)
     }
+
+    /// Monthly temperatures of the shallowest ground profile in the weather
+    /// file header (typically 0.5 m), or `None` if the file has none.
+    pub fn shallowest_ground_temps(&self) -> Option<&EpwGroundTemps> {
+        self.ground_temperatures.iter().min_by(|a, b| {
+            a.depth
+                .partial_cmp(&b.depth)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    }
 }
 
 // ─── EPW Parser ──────────────────────────────────────────────────────────────
@@ -1013,6 +1023,26 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn test_parse_epw_ground_temperatures() {
+        let epw_content = "LOCATION,Denver,CO,USA,TMY3,725650,39.74,-104.98,-7.0,1614.0\n\
+            DESIGN CONDITIONS,0\n\
+            TYPICAL/EXTREME PERIODS,0\n\
+            GROUND TEMPERATURES,2,2,,,,1,2,3,4,5,6,7,8,9,10,11,12,.5,,,,-1,0,3,8,13,18,21,20,16,11,5,1\n\
+            HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0\n\
+            COMMENTS 1,test\n\
+            COMMENTS 2,test\n\
+            DATA PERIODS,1,1,Data,Sunday,1/1,12/31\n\
+            1984,1,1,1,60,A7A7A7A7*0?9?9?9?9?9?9?9*0?9?9?9?9?9?9*,-5.0,-11.0,63,83200,0,0,280,0,0,0,0,0,0,0,320,4.1,10,9,16.1,77777,9,999999999,0,0.039,0,88,0.000,0.0,0\n";
+
+        let data = read_epw(epw_content.as_bytes()).unwrap();
+        assert_eq!(data.ground_temperatures.len(), 2);
+        let shallow = data.shallowest_ground_temps().expect("ground temps");
+        assert!((shallow.depth - 0.5).abs() < 1e-9);
+        assert!((shallow.monthly_temps[0] - (-1.0)).abs() < 1e-9);
+        assert!((shallow.monthly_temps[6] - 21.0).abs() < 1e-9);
+    }
 
     #[test]
     fn test_parse_epw_location() {

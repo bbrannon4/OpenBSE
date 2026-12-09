@@ -1402,6 +1402,8 @@ openbse uncertainty model.yaml --mode lhs --samples 100 --seed 7
 openbse uncertainty model.yaml --mode lhs --samples unlimited
 ```
 
+The analysis compares annual results, so it needs an annual simulation: a model with `run_mode: design_loads` is refused. Parametric runs of such a model write one `<stem>_<run>_design_loads.json` each.
+
 | Tag key | Meaning |
 |---|---|
 | `value` | Base value: what a plain run uses. Required. |
