@@ -1556,7 +1556,12 @@ pub fn run_sizing(
     // System capacities with sizing factors
     let system_heating_capacity = system_sizing.coincident_peak_heating * heating_sizing_factor;
     let system_cooling_capacity = system_sizing.coincident_peak_cooling * cooling_sizing_factor;
-    let system_airflow: f64 = zone_sizing.zone_design_airflow.values().sum();
+    // Summed in model zone order: a HashMap's order changes from run to run,
+    // and float addition is not associative.
+    let system_airflow: f64 = zone_row_order(&env.zones, &zone_sizing.zone_design_airflow)
+        .iter()
+        .map(|name| zone_sizing.zone_design_airflow[name])
+        .sum();
     let system_volume_flow = system_airflow / rho_air;
 
     log::info!("── System Sizing Results ───────────────────────────────");
@@ -1598,6 +1603,7 @@ pub fn run_sizing(
     write_zone_sizing_csv(&zone_sizing, &env.zones, output_dir, input_stem, rho_air);
     write_system_sizing_csv(
         &zone_sizing,
+        &env.zones,
         &system_sizing,
         system_heating_capacity,
         system_cooling_capacity,
@@ -1689,9 +1695,39 @@ fn write_zone_sizing_csv(
     }
 }
 
+/// The keys of `values` in a stable order: the model's zone order, then any
+/// key not among the model's zones sorted by name. A HashMap's own order
+/// changes from run to run, so output written in it is not reproducible.
+fn zone_row_order<V>(
+    zones: &[openbse_envelope::zone::ZoneState],
+    values: &HashMap<String, V>,
+) -> Vec<String> {
+    ordered_keys(zones.iter().map(|z| z.input.name.as_str()), values)
+}
+
+fn ordered_keys<'a, V>(
+    model_order: impl Iterator<Item = &'a str>,
+    values: &HashMap<String, V>,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut names: Vec<String> = model_order
+        .filter(|name| values.contains_key(*name) && seen.insert(*name))
+        .map(str::to_string)
+        .collect();
+    let mut rest: Vec<String> = values
+        .keys()
+        .filter(|name| !seen.contains(name.as_str()))
+        .cloned()
+        .collect();
+    rest.sort();
+    names.extend(rest);
+    names
+}
+
 /// Write system sizing results to a CSV file.
 fn write_system_sizing_csv(
     zone_sizing: &ZoneSizingResult,
+    zones: &[openbse_envelope::zone::ZoneState],
     system_sizing: &SystemSizingResult,
     system_heating_cap: f64,
     system_cooling_cap: f64,
@@ -1722,9 +1758,10 @@ fn write_system_sizing_csv(
 
     let mut total_zone_heating = 0.0_f64;
     let mut total_zone_cooling = 0.0_f64;
-    for (name, &ph) in &zone_sizing.zone_peak_heating {
-        let pc = zone_sizing.zone_peak_cooling.get(name).unwrap_or(&0.0);
-        let md = zone_sizing.zone_design_airflow.get(name).unwrap_or(&0.0);
+    for name in zone_row_order(zones, &zone_sizing.zone_peak_heating) {
+        let ph = zone_sizing.zone_peak_heating[&name];
+        let pc = zone_sizing.zone_peak_cooling.get(&name).unwrap_or(&0.0);
+        let md = zone_sizing.zone_design_airflow.get(&name).unwrap_or(&0.0);
         total_zone_heating += ph;
         total_zone_cooling += pc;
         lines.push(format!("{},{:.1},{:.1},{:.4}", name, ph, pc, md));
@@ -1792,6 +1829,19 @@ fn write_system_sizing_csv(
 
 #[cfg(test)]
 mod tests {
+    /// Zone rows follow the model's zone order, with zones not in the model
+    /// sorted after them, whatever the HashMap's iteration order.
+    #[test]
+    fn zone_rows_follow_model_order() {
+        let values: std::collections::HashMap<String, f64> =
+            ["Core", "South", "Extra B", "North", "Extra A"]
+                .iter()
+                .map(|n| (n.to_string(), 1.0))
+                .collect();
+        let order = super::ordered_keys(["South", "Missing", "Core", "North"].into_iter(), &values);
+        assert_eq!(order, ["South", "Core", "North", "Extra A", "Extra B"]);
+    }
+
     /// On a cooling design day a heating-only zone (cooling setpoint 100 °C)
     /// floats between its heating setpoint and 100 °C instead of being held
     /// at 100 °C from below; a zone without a thermostat holds the one
