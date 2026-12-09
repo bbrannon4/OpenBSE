@@ -36,7 +36,7 @@ export const STAGES: StageInfo[] = [
     title: "Build and inspect the model",
     pages: [
       { id: "inputs", label: "Inputs", title: "Edit the model's objects and fields" },
-      { id: "geometry", label: "Geometry", title: "3D view of the model's surfaces (read-only)" },
+      { id: "geometry", label: "Geometry", title: "3D view of the model's surfaces: move corners and push or pull surfaces" },
       { id: "network", label: "HVAC Network", title: "Air-side and water-side system diagram" },
     ],
   },

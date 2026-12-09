@@ -1,14 +1,29 @@
 import { useChartTheme } from "../lib/chart-theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
-import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
+import { OrbitControls, PerspectiveCamera, TransformControls } from "@react-three/drei";
 import * as THREE from "three";
-import { modelGeometry, polygonArea, triangulate, type ModelSurface, type SurfaceKind } from "../lib/geometry";
+import { modelGeometry, polygonArea, triangulate, type ModelSurface, type SurfaceKind, type V3 } from "../lib/geometry";
+import {
+  PLANAR_TOLERANCE,
+  applyToModel,
+  applyToSurfaces,
+  buildCorners,
+  centroid,
+  cornerKey,
+  planCornerMove,
+  planFaceMove,
+  planarityError,
+  unitNormal,
+  type Corner,
+  type VertexMoves,
+} from "../lib/geometry-edit";
 import type { Model } from "../lib/yaml-doc";
 import { CompassUpdater } from "./ComfortView";
 
-
 type ColorBy = "type" | "zone" | "boundary";
+/** View only, move corners, or push and pull whole surfaces. */
+type EditMode = "view" | "vertex" | "face";
 
 const KIND_GROUPS: { key: string; label: string; kinds: SurfaceKind[] }[] = [
   { key: "walls", label: "Walls", kinds: ["wall"] },
@@ -48,10 +63,32 @@ const KIND_LABEL: Record<SurfaceKind, string> = {
   shading: "Shading surface",
 };
 
-/** Model › Geometry: a read-only 3D view of the surfaces in the model. */
-export function GeometryView({ model }: { model: Model }) {
+const SNAP_STEPS = [0, 0.01, 0.05, 0.1, 0.5, 1];
+const SELECTED = "#7aa2f7";
+
+/** The parts of the model that geometry edits change, kept for undo. */
+interface GeometrySnapshot {
+  surfaces: unknown;
+  shading_surfaces: unknown;
+}
+
+const surfaceKey = (s: ModelSurface) => `${s.source}:${s.index}`;
+const snapTo = (v: number, step: number) => (step > 0 ? Math.round(v / step) * step : v);
+const fmt = (v: number) => (Math.abs(v) < 5e-5 ? "0" : v.toFixed(3).replace(/\.?0+$/, ""));
+
+interface GeometryViewProps {
+  /** The model as edited: edits are written here. */
+  model: Model;
+  /** The same model with uncertain inputs at their base values, for drawing. */
+  modelAtBase: Model;
+  onModelChange: (model: Model) => void;
+}
+
+/** Model › Geometry: a 3D view of the model's surfaces, with tools to move corners and push or pull surfaces. */
+export function GeometryView({ model, modelAtBase, onModelChange }: GeometryViewProps) {
   const theme = useChartTheme();
-  const geometry = useMemo(() => modelGeometry(model), [model]);
+  const geometry = useMemo(() => modelGeometry(modelAtBase), [modelAtBase]);
+  const corners = useMemo(() => buildCorners(geometry.surfaces), [geometry]);
   const zones = useMemo(
     () => [...new Set(geometry.surfaces.map((s) => s.zone).filter((z): z is string => z !== null))],
     [geometry]
@@ -59,26 +96,122 @@ export function GeometryView({ model }: { model: Model }) {
   const [colorBy, setColorBy] = useState<ColorBy>("type");
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [zoneFilter, setZoneFilter] = useState<string>("");
-  const [selected, setSelected] = useState<ModelSurface | null>(null);
+  const [mode, setMode] = useState<EditMode>("view");
+  const [snap, setSnap] = useState(0.1);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [cornerSel, setCornerSel] = useState<string | null>(null);
   const [hoveredName, setHoveredName] = useState<string | null>(null);
+  const [preview, setPreview] = useState<VertexMoves | null>(null);
+  const [past, setPast] = useState<GeometrySnapshot[]>([]);
+  const [future, setFuture] = useState<GeometrySnapshot[]>([]);
   const [fitKey, setFitKey] = useState(0);
+  const dragEnded = useRef(0);
   const compass = useRef<HTMLDivElement>(null);
   const setBearing = useCallback((rad: number) => {
     if (compass.current) compass.current.style.transform = `rotate(${-rad}rad)`;
   }, []);
 
+  const drawn = useMemo(() => (preview ? applyToSurfaces(geometry.surfaces, preview) : geometry.surfaces), [geometry, preview]);
   const hiddenKinds = useMemo(
     () => new Set(KIND_GROUPS.filter((g) => hidden.has(g.key)).flatMap((g) => g.kinds)),
     [hidden]
   );
-  const shown = useMemo(
-    () =>
-      geometry.surfaces.filter(
-        // Shading belongs to no zone and stays as context under a zone filter
-        (s) => !hiddenKinds.has(s.kind) && (!zoneFilter || s.zone === zoneFilter || s.kind === "shading")
-      ),
-    [geometry, hiddenKinds, zoneFilter]
+  const isShown = useCallback(
+    // Shading belongs to no zone and stays as context under a zone filter
+    (s: ModelSurface) => !hiddenKinds.has(s.kind) && (!zoneFilter || s.zone === zoneFilter || s.kind === "shading"),
+    [hiddenKinds, zoneFilter]
   );
+  const shown = useMemo(() => drawn.filter(isShown), [drawn, isShown]);
+  const selectedIndex = selectedKey ? geometry.surfaces.findIndex((s) => surfaceKey(s) === selectedKey) : -1;
+  const selected = selectedIndex >= 0 ? drawn[selectedIndex] : null;
+  const corner = cornerSel ? corners.get(cornerSel) ?? null : null;
+
+  const modelRadius = useMemo(() => {
+    const box = new THREE.Box3();
+    for (const s of geometry.surfaces) for (const p of s.vertices) box.expandByPoint(new THREE.Vector3(...p));
+    return box.isEmpty() ? 1 : Math.max(box.getSize(new THREE.Vector3()).length() / 2, 1);
+  }, [geometry]);
+
+  const warped = useMemo(
+    () => geometry.surfaces.filter((s) => planarityError(s.vertices) > PLANAR_TOLERANCE),
+    [geometry]
+  );
+  const fixedSizes = useMemo(() => fixedSizeNotes(model), [model]);
+
+  // ----- Editing -----
+
+  const snapshot = useCallback(
+    (): GeometrySnapshot => ({ surfaces: model.surfaces, shading_surfaces: model.shading_surfaces }),
+    [model]
+  );
+  const restore = useCallback(
+    (snap: GeometrySnapshot) => {
+      const next: Model = { ...model };
+      for (const [k, v] of Object.entries(snap)) {
+        if (v === undefined) delete next[k];
+        else next[k] = v;
+      }
+      onModelChange(next);
+    },
+    [model, onModelChange]
+  );
+  const commit = useCallback(
+    (moves: VertexMoves) => {
+      setPreview(null);
+      if (moves.size === 0) return;
+      setPast((p) => [...p.slice(-99), snapshot()]);
+      setFuture([]);
+      onModelChange(applyToModel(model, geometry.surfaces, moves));
+    },
+    [geometry, model, onModelChange, snapshot]
+  );
+  const undo = useCallback(() => {
+    if (past.length === 0) return;
+    setFuture((f) => [snapshot(), ...f]);
+    setPast((p) => p.slice(0, -1));
+    restore(past[past.length - 1]);
+    setCornerSel(null);
+  }, [past, restore, snapshot]);
+  const redo = useCallback(() => {
+    if (future.length === 0) return;
+    setPast((p) => [...p, snapshot()]);
+    setFuture((f) => f.slice(1));
+    restore(future[0]);
+    setCornerSel(null);
+  }, [future, restore, snapshot]);
+
+  const moveCorner = useCallback(
+    (c: Corner, to: V3) => {
+      commit(planCornerMove(c, to));
+      setCornerSel(cornerKey(to));
+    },
+    [commit]
+  );
+  const pushFace = useCallback(
+    (index: number, offset: number) => commit(planFaceMove(geometry.surfaces, corners, index, offset)),
+    [commit, corners, geometry]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if (mod && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
+      } else if (e.key === "Escape") {
+        setSelectedKey(null);
+        setCornerSel(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [undo, redo]);
 
   const colorOf = useCallback(
     (s: ModelSurface): string => {
@@ -114,14 +247,69 @@ export function GeometryView({ model }: { model: Model }) {
             ? `This model's ${geometry.undrawn.length} surface(s) are given by area, azimuth and tilt, without vertices, so they have no shape to draw.`
             : "This model has no surfaces yet. Add them in Model › Inputs › Surfaces."}
         </p>
-        <p className="comfort-note">The Geometry view reads surface vertices from the model. Editing geometry here is planned.</p>
+        <p className="comfort-note">The Geometry view reads and edits surface vertices; it does not create surfaces yet.</p>
       </div>
     );
   }
 
+  // Corners worth a handle: those of the surfaces on screen
+  const handleCorners =
+    mode === "vertex"
+      ? [...corners.values()].filter((c) => c.refs.some((r) => isShown(geometry.surfaces[r.surface])))
+      : [];
+  const faceEditable = selected && selected.kind !== "window" && selected.kind !== "door";
+  const faceNormal = mode === "face" && selected && faceEditable ? unitNormal(geometry.surfaces[selectedIndex].vertices) : null;
+
+  const onCanvasMiss = () => {
+    // Releasing the move arrows also ends as a click on empty space; keep the selection then
+    if (performance.now() - dragEnded.current < 300) return;
+    setSelectedKey(null);
+    setCornerSel(null);
+  };
+
   return (
     <div className="comfort-view geometry-view">
       <div className="comfort-toolbar">
+        <div className="agg-buttons" role="group" aria-label="Edit mode">
+          {(
+            [
+              ["view", "View", "Look around; click a surface for its details"],
+              ["vertex", "Move vertices", "Click a corner, then drag its arrows or type its coordinates"],
+              ["face", "Push / pull faces", "Click a wall, roof or floor, then drag its arrow or type a distance"],
+            ] as [EditMode, string, string][]
+          ).map(([m, label, title]) => (
+            <button
+              key={m}
+              className={`btn-agg ${mode === m ? "active" : ""}`}
+              title={title}
+              onClick={() => {
+                setMode(m);
+                setCornerSel(null);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        {mode !== "view" && (
+          <label title="Drag steps">
+            Snap
+            <select value={snap} onChange={(e) => setSnap(Number(e.target.value))}>
+              {SNAP_STEPS.map((s) => (
+                <option key={s} value={s}>
+                  {s === 0 ? "Off" : `${s} m`}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        <button className="comfort-export" onClick={undo} disabled={past.length === 0} title="Undo the last geometry edit (⌘Z)">
+          Undo
+        </button>
+        <button className="comfort-export" onClick={redo} disabled={future.length === 0} title="Redo (⇧⌘Z)">
+          Redo
+        </button>
+        <span className="geometry-toolbar-sep" />
         <label>
           Colour by
           <select value={colorBy} onChange={(e) => setColorBy(e.target.value as ColorBy)}>
@@ -163,12 +351,18 @@ export function GeometryView({ model }: { model: Model }) {
         </button>
         <span className="comfort-note">
           {shown.length} of {geometry.surfaces.length} surfaces shown
-          {geometry.undrawn.length > 0 && ` · ${geometry.undrawn.length} without vertices, not drawn`} · read-only
+          {geometry.undrawn.length > 0 && ` · ${geometry.undrawn.length} without vertices, not drawn`}
+          {warped.length > 0 && (
+            <span className="geometry-warning" title={warped.map((s) => s.name).join("\n")}>
+              {" "}
+              · {warped.length} not flat
+            </span>
+          )}
         </span>
       </div>
 
       <div className="comfort-stage">
-        <Canvas onPointerMissed={() => setSelected(null)}>
+        <Canvas onPointerMissed={onCanvasMiss}>
           <PerspectiveCamera makeDefault fov={40} near={0.1} far={5000} />
           <color attach="background" args={[theme.background]} />
           <ambientLight intensity={1.6} />
@@ -178,16 +372,68 @@ export function GeometryView({ model }: { model: Model }) {
           <group rotation={[-Math.PI / 2, 0, 0]}>
             {shown.map((s) => (
               <SurfaceMesh
-                key={`${s.source}:${s.name}`}
+                key={surfaceKey(s)}
                 surface={s}
                 color={colorOf(s)}
-                highlight={selected === s ? "selected" : hoveredName === s.name ? "hover" : null}
+                highlight={selectedKey === surfaceKey(s) ? "selected" : hoveredName === s.name ? "hover" : null}
+                // In vertex mode clicks go to the corner handles, even those behind a surface
+                interactive={mode !== "vertex"}
                 onHover={setHoveredName}
-                onSelect={setSelected}
+                onSelect={(sel) => {
+                  setSelectedKey(surfaceKey(sel));
+                  setCornerSel(null);
+                }}
               />
             ))}
             <Edges surfaces={shown} />
+            {handleCorners.map((c) => (
+              <CornerHandle
+                key={c.key}
+                position={c.position}
+                radius={modelRadius * 0.012}
+                selected={c.key === cornerSel}
+                onSelect={() => {
+                  setCornerSel(c.key);
+                  setSelectedKey(null);
+                }}
+              />
+            ))}
           </group>
+          {/* The move arrows sit outside the Z-up group: inside it they would be rotated twice */}
+          {mode === "vertex" && corner && (
+            <MoveGizmo
+              key={`${corner.key}:${corner.position.join(",")}`}
+              at={corner.position}
+              normal={null}
+              onDrag={(p) => {
+                const d = p.map((v, i) => snapTo(v - corner.position[i], snap));
+                setPreview(planCornerMove(corner, [corner.position[0] + d[0], corner.position[1] + d[1], corner.position[2] + d[2]]));
+              }}
+              onEnd={(p) => {
+                dragEnded.current = performance.now();
+                const d = p.map((v, i) => snapTo(v - corner.position[i], snap));
+                if (d.every((v) => Math.abs(v) < 1e-9)) setPreview(null);
+                else moveCorner(corner, [corner.position[0] + d[0], corner.position[1] + d[1], corner.position[2] + d[2]]);
+              }}
+            />
+          )}
+          {faceNormal && selectedIndex >= 0 && (
+            <MoveGizmo
+              key={`${selectedKey}:${geometry.surfaces[selectedIndex].vertices.flat().join(",")}`}
+              at={centroid(geometry.surfaces[selectedIndex].vertices)}
+              normal={faceNormal}
+              onDrag={(p, start) => {
+                const off = snapTo(dot3(sub3(p, start), faceNormal), snap);
+                setPreview(planFaceMove(geometry.surfaces, corners, selectedIndex, off));
+              }}
+              onEnd={(p, start) => {
+                dragEnded.current = performance.now();
+                const off = snapTo(dot3(sub3(p, start), faceNormal), snap);
+                if (Math.abs(off) < 1e-9) setPreview(null);
+                else pushFace(selectedIndex, off);
+              }}
+            />
+          )}
           <CameraFit key={`${fitKey}:${zoneFilter}`} surfaces={shown.length > 0 ? shown : geometry.surfaces} />
           <CompassUpdater onBearing={setBearing} />
         </Canvas>
@@ -210,17 +456,147 @@ export function GeometryView({ model }: { model: Model }) {
           ))}
         </div>
 
-        {selected ? (
-          <SurfaceInfo surface={selected} onClose={() => setSelected(null)} />
+        {mode === "vertex" && corner ? (
+          <CornerPanel
+            corner={corner}
+            surfaces={geometry.surfaces}
+            snap={snap}
+            fixedSizes={fixedSizes}
+            onMove={(to) => moveCorner(corner, to)}
+            onClose={() => setCornerSel(null)}
+          />
+        ) : selected ? (
+          <SurfaceInfo
+            surface={selected}
+            mode={mode}
+            editable={!!faceEditable}
+            snap={snap}
+            fixedSizes={fixedSizes}
+            onPush={(offset) => pushFace(selectedIndex, offset)}
+            onClose={() => setSelectedKey(null)}
+          />
+        ) : hoveredName ? (
+          <div className="geometry-hover">{hoveredName}</div>
         ) : (
-          hoveredName && <div className="geometry-hover">{hoveredName}</div>
+          mode !== "view" && (
+            <div className="geometry-hover">
+              {mode === "vertex"
+                ? "Click a corner to move it. Every surface that meets there moves with it."
+                : "Click a wall, roof or floor to push or pull it. The surfaces around it stretch to follow."}
+            </div>
+          )
         )}
       </div>
     </div>
   );
 }
 
-function SurfaceInfo({ surface, onClose }: { surface: ModelSurface; onClose: () => void }) {
+const sub3 = (a: V3, b: V3): V3 => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot3 = (a: V3, b: V3) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+/** Zones and surfaces whose size is typed in, which an edit to the vertices does not update. */
+function fixedSizeNotes(model: Model): string[] {
+  const notes: string[] = [];
+  const list = (k: string) => (Array.isArray(model[k]) ? (model[k] as Record<string, unknown>[]) : []);
+  const fixedZones = list("zones").filter(
+    (z) => (typeof z.volume === "number" && z.volume > 0) || (typeof z.floor_area === "number" && z.floor_area > 0)
+  );
+  if (fixedZones.length > 0) {
+    notes.push(
+      `${fixedZones.length} zone(s) have a typed-in volume or floor area, which stays as typed: ${fixedZones
+        .map((z) => String(z.name))
+        .join(", ")}. Set it to 0 to calculate it from the surfaces.`
+    );
+  }
+  const fixedAreas = list("surfaces").filter((s) => typeof s.area === "number" && s.area > 0);
+  if (fixedAreas.length > 0) {
+    notes.push(`${fixedAreas.length} surface(s) have a typed-in area, which stays as typed. Set it to 0 to calculate it from the vertices.`);
+  }
+  return notes;
+}
+
+function NumberField({ label, value, step, onCommit }: { label: string; value: number; step: number; onCommit: (v: number) => void }) {
+  // Remounted (by key) when the value changes, so the text starts from the new value
+  const [text, setText] = useState(fmt(value));
+  const done = () => {
+    const v = Number(text);
+    if (text.trim() !== "" && Number.isFinite(v) && Math.abs(v - value) > 1e-9) onCommit(v);
+    else setText(fmt(value));
+  };
+  return (
+    <label className="geometry-field">
+      <span>{label}</span>
+      <input
+        type="number"
+        step={step || 0.01}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={done}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        }}
+      />
+      <span className="geometry-unit">m</span>
+    </label>
+  );
+}
+
+function CornerPanel({
+  corner,
+  surfaces,
+  snap,
+  fixedSizes,
+  onMove,
+  onClose,
+}: {
+  corner: Corner;
+  surfaces: ModelSurface[];
+  snap: number;
+  fixedSizes: string[];
+  onMove: (to: V3) => void;
+  onClose: () => void;
+}) {
+  const names = [...new Set(corner.refs.map((r) => surfaces[r.surface].name))];
+  const p = corner.position;
+  return (
+    <div className="geometry-info">
+      <div className="geometry-info-header">
+        <strong>Corner</strong>
+        <button className="btn-icon" onClick={onClose} title="Close">
+          ×
+        </button>
+      </div>
+      <div className="geometry-fields">
+        <NumberField key={`x${p[0]}`} label="x (east)" value={p[0]} step={snap} onCommit={(v) => onMove([v, p[1], p[2]])} />
+        <NumberField key={`y${p[1]}`} label="y (north)" value={p[1]} step={snap} onCommit={(v) => onMove([p[0], v, p[2]])} />
+        <NumberField key={`z${p[2]}`} label="z (up)" value={p[2]} step={snap} onCommit={(v) => onMove([p[0], p[1], v])} />
+      </div>
+      <p className="geometry-info-hint">
+        Shared by {names.length} surface{names.length === 1 ? "" : "s"}, which all move with it: {names.join(", ")}.
+      </p>
+      <FixedSizeNotes notes={fixedSizes} />
+    </div>
+  );
+}
+
+function SurfaceInfo({
+  surface,
+  mode,
+  editable,
+  snap,
+  fixedSizes,
+  onPush,
+  onClose,
+}: {
+  surface: ModelSurface;
+  mode: EditMode;
+  editable: boolean;
+  snap: number;
+  fixedSizes: string[];
+  onPush: (offset: number) => void;
+  onClose: () => void;
+}) {
+  const flatness = planarityError(surface.vertices);
   const rows: [string, string][] = [
     ["Type", KIND_LABEL[surface.kind]],
     ...(surface.zone ? ([["Zone", surface.zone]] as [string, string][]) : []),
@@ -245,8 +621,163 @@ function SurfaceInfo({ surface, onClose }: { surface: ModelSurface; onClose: () 
           </div>
         ))}
       </dl>
-      <p className="geometry-info-hint">Edit this surface in Model › Inputs › {surface.source === "surfaces" ? "Surfaces" : "Shading Surfaces"}.</p>
+      {flatness > PLANAR_TOLERANCE && (
+        <p className="geometry-warning-text">
+          Not flat: a corner is {flatness.toFixed(3)} m off the surface's plane. The engine treats surfaces as flat, so
+          move the corners back into one plane.
+        </p>
+      )}
+      {mode === "face" &&
+        (editable ? (
+          <>
+            <div className="geometry-fields">
+              <PushField step={snap} onPush={onPush} />
+            </div>
+            <p className="geometry-info-hint">
+              Positive moves the surface outwards, along the direction its outside faces. The surfaces it meets stretch
+              to follow, and its windows and doors move with it.
+            </p>
+            <FixedSizeNotes notes={fixedSizes} />
+          </>
+        ) : (
+          <p className="geometry-info-hint">Windows and doors move with their wall. Push or pull the wall, or move their corners.</p>
+        ))}
+      {mode === "view" && (
+        <p className="geometry-info-hint">
+          Edit its fields in Model › Inputs › {surface.source === "surfaces" ? "Surfaces" : "Shading Surfaces"}.
+        </p>
+      )}
     </div>
+  );
+}
+
+function PushField({ step, onPush }: { step: number; onPush: (offset: number) => void }) {
+  const [text, setText] = useState("");
+  const v = Number(text);
+  const ok = text.trim() !== "" && Number.isFinite(v) && v !== 0;
+  return (
+    <div className="geometry-field">
+      <span>Push / pull</span>
+      <input
+        type="number"
+        step={step || 0.01}
+        placeholder="0"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && ok) {
+            onPush(v);
+            setText("");
+          }
+        }}
+      />
+      <span className="geometry-unit">m</span>
+      <button
+        className="comfort-export"
+        disabled={!ok}
+        onClick={() => {
+          onPush(v);
+          setText("");
+        }}
+      >
+        Apply
+      </button>
+    </div>
+  );
+}
+
+function FixedSizeNotes({ notes }: { notes: string[] }) {
+  return (
+    <>
+      {notes.map((n) => (
+        <p key={n} className="geometry-info-hint">
+          {n}
+        </p>
+      ))}
+    </>
+  );
+}
+
+/** The model is Z-up (X east, Y north); the scene is three.js Y-up. */
+const MODEL_TO_SCENE = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI / 2, 0, 0));
+const toScene = (p: V3) => new THREE.Vector3(p[0], p[2], -p[1]);
+const toModel = (v: THREE.Vector3): V3 => [v.x, -v.z, v.y];
+
+/**
+ * Move arrows on a point. With a normal, only the arrow along it is shown, so
+ * the drag pushes or pulls along that direction. Positions are in model coordinates.
+ */
+function MoveGizmo({
+  at,
+  normal,
+  onDrag,
+  onEnd,
+}: {
+  at: V3;
+  normal: V3 | null;
+  onDrag: (p: V3, start: V3) => void;
+  onEnd: (p: V3, start: V3) => void;
+}) {
+  const [target, setTarget] = useState<THREE.Group | null>(null);
+  useEffect(() => {
+    if (!target) return;
+    target.position.copy(toScene(at));
+    // Local axes: model X (east), Y (north), Z (up); with a normal, local Z along it
+    target.quaternion.copy(MODEL_TO_SCENE);
+    if (normal) target.quaternion.multiply(new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), new THREE.Vector3(...normal)));
+    target.updateMatrixWorld();
+    // Placed once; the gizmo is remounted after each edit
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target]);
+  const pos = (): V3 => (target ? toModel(target.position) : at);
+  return (
+    <>
+      <group ref={setTarget} />
+      {target && (
+        <TransformControls
+          object={target}
+          mode="translate"
+          space="local"
+          showX={!normal}
+          showY={!normal}
+          size={0.9}
+          onObjectChange={() => onDrag(pos(), at)}
+          onMouseUp={() => onEnd(pos(), at)}
+        />
+      )}
+    </>
+  );
+}
+
+function CornerHandle({
+  position,
+  radius,
+  selected,
+  onSelect,
+}: {
+  position: V3;
+  radius: number;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const [hover, setHover] = useState(false);
+  return (
+    <mesh
+      position={position}
+      renderOrder={5}
+      onPointerOver={(e: ThreeEvent<PointerEvent>) => {
+        e.stopPropagation();
+        setHover(true);
+      }}
+      onPointerOut={() => setHover(false)}
+      onClick={(e: ThreeEvent<MouseEvent>) => {
+        e.stopPropagation();
+        onSelect();
+      }}
+    >
+      <sphereGeometry args={[selected || hover ? radius * 1.4 : radius, 12, 8]} />
+      <meshBasicMaterial color={selected ? SELECTED : hover ? "#ffffff" : "#e0af68"} depthTest={false} transparent opacity={0.95} />
+    </mesh>
   );
 }
 
@@ -254,12 +785,14 @@ function SurfaceMesh({
   surface,
   color,
   highlight,
+  interactive,
   onHover,
   onSelect,
 }: {
   surface: ModelSurface;
   color: string;
   highlight: "hover" | "selected" | null;
+  interactive: boolean;
   onHover: (name: string | null) => void;
   onSelect: (s: ModelSurface) => void;
 }) {
@@ -271,12 +804,13 @@ function SurfaceMesh({
   }, [surface]);
   useEffect(() => () => geom.dispose(), [geom]);
   const glass = surface.kind === "window";
-  const shown = highlight === "selected" ? "#7aa2f7" : color;
+  const shown = highlight === "selected" ? SELECTED : color;
 
   return (
     <mesh
       geometry={geom}
       renderOrder={glass ? 2 : 1}
+      raycast={interactive ? THREE.Mesh.prototype.raycast : () => null}
       onPointerOver={(e: ThreeEvent<PointerEvent>) => {
         e.stopPropagation();
         onHover(surface.name);

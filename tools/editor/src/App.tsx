@@ -562,7 +562,7 @@ function App() {
           </div>
         );
       case "geometry":
-        return <GeometryView model={modelAtBase} />;
+        return <GeometryView model={model} modelAtBase={modelAtBase} onModelChange={replaceModel} />;
       case "network":
         return (
           <NetworkView

@@ -76,10 +76,16 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
                 for uncertainty analysis.
               </li>
               <li>
-                <strong>Geometry</strong>: a read-only 3D view of the surfaces
-                that have vertices, coloured by type, zone or boundary
-                condition. Drag to orbit, scroll to zoom, right-drag to pan;
-                click a surface to see its details.
+                <strong>Geometry</strong>: a 3D view of the surfaces that have
+                vertices, coloured by type, zone or boundary condition. Drag to
+                orbit, scroll to zoom, right-drag to pan; click a surface to see
+                its details. <em>Move vertices</em>: click a corner, then drag
+                its arrows or type its coordinates; every surface that meets
+                there moves with it. <em>Push / pull faces</em>: click a wall,
+                roof or floor, then drag its arrow or type a distance; the
+                surfaces around it stretch and its windows move with it. Snap
+                sets the drag step; Undo and Redo (⌘Z, ⇧⌘Z) step through the
+                edits made on this page.
               </li>
               <li>
                 <strong>HVAC Network</strong>: the air-side and water-side
