@@ -202,11 +202,14 @@ export function VariableBrowser({
 
   const searchLower = search.toLowerCase();
 
-  const matchesSearch = (v: CsvVariable) =>
-    !searchLower ||
-    v.variable.toLowerCase().includes(searchLower) ||
-    v.component.toLowerCase().includes(searchLower) ||
-    v.raw.toLowerCase().includes(searchLower);
+  const matchesSearch = useCallback(
+    (v: CsvVariable) =>
+      !searchLower ||
+      v.variable.toLowerCase().includes(searchLower) ||
+      v.component.toLowerCase().includes(searchLower) ||
+      v.raw.toLowerCase().includes(searchLower),
+    [searchLower]
+  );
 
   const filteredComponentTree = useMemo(() => {
     if (!searchLower) return componentTree;
@@ -228,7 +231,7 @@ export function VariableBrowser({
       }
     }
     return filtered;
-  }, [componentTree, searchLower]);
+  }, [componentTree, searchLower, matchesSearch]);
 
   const selectedCount = (vars: CsvVariable[]) =>
     vars.filter((v) => selectedVarIndices.has(v.columnIndex)).length;

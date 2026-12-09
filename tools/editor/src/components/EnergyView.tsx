@@ -13,6 +13,7 @@ import type { ResultCase } from "../App";
 import type { UnitSystem } from "../lib/units";
 import type { CsvVariable, ParsedCsv } from "../lib/csv";
 import { parseSummaryCsv, summaryPathFor, type SummaryReport } from "../lib/summary-csv";
+import { chartTheme, type ChartTheme } from "../lib/chart-theme";
 
 echarts.use([BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
 
@@ -20,36 +21,36 @@ const MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Se
 const KWH_TO_KBTU = 3.41214;
 
 // Ordered: more specific keys must come before generic ones they contain.
-const END_USE_COLORS: Array<[string, string]> = [
-  ["heating (gas)", "#ff9e64"],
-  ["natural_gas", "#ff9e64"],
-  ["heat rejection", "#2ac3de"],
-  ["heat recovery", "#c0caf5"],
-  ["humidification", "#b4f9f8"],
-  ["it equipment", "#ff007c"],
-  ["distribution", "#565f89"],
-  ["cooling", "#7aa2f7"],
-  ["heating", "#f7768e"],
-  ["fans", "#9aa5ce"],
-  ["fan", "#9aa5ce"],
-  ["pumps", "#bb9af7"],
-  ["pump", "#bb9af7"],
-  ["exterior lighting", "#d4a95a"],
-  ["lighting", "#e0af68"],
-  ["lights", "#e0af68"],
-  ["exterior equipment", "#73a35a"],
-  ["equipment", "#9ece6a"],
-  ["dhw", "#73daca"],
-  ["hot_water", "#73daca"],
-  ["refrigeration", "#7dcfff"],
+const END_USE_COLORS: Array<[string, keyof ChartTheme]> = [
+  ["heating (gas)", "orange"],
+  ["natural_gas", "orange"],
+  ["heat rejection", "sky"],
+  ["heat recovery", "text"],
+  ["humidification", "ice"],
+  ["it equipment", "pink"],
+  ["distribution", "muted"],
+  ["cooling", "accent"],
+  ["heating", "red"],
+  ["fans", "secondary"],
+  ["fan", "secondary"],
+  ["pumps", "magenta"],
+  ["pump", "magenta"],
+  ["exterior lighting", "gold"],
+  ["lighting", "yellow"],
+  ["lights", "yellow"],
+  ["exterior equipment", "olive"],
+  ["equipment", "green"],
+  ["dhw", "teal"],
+  ["hot_water", "teal"],
+  ["refrigeration", "cyan"],
 ];
 
-function endUseColor(endUse: string): string {
+function endUseColor(endUse: string, theme: ChartTheme): string {
   const lower = endUse.toLowerCase();
   for (const [key, color] of END_USE_COLORS) {
-    if (lower.includes(key)) return color;
+    if (lower.includes(key)) return theme[color];
   }
-  return "#9aa5ce";
+  return theme.secondary;
 }
 
 function formatFuelLabel(fuel: string): string {
@@ -75,7 +76,7 @@ interface EndUseVariable {
   color: string;
 }
 
-function findEnergyEndUses(parsed: ParsedCsv): EndUseVariable[] {
+function findEnergyEndUses(parsed: ParsedCsv, theme: ChartTheme): EndUseVariable[] {
   const result: EndUseVariable[] = [];
   const fuelPrefixes = ["electricity", "natural_gas", "district_heat", "district_cool"];
 
@@ -111,7 +112,7 @@ function findEnergyEndUses(parsed: ParsedCsv): EndUseVariable[] {
         fuel,
         endUse,
         label,
-        color: endUseColor(endUse),
+        color: endUseColor(endUse, theme),
       });
     }
   }
@@ -227,14 +228,18 @@ export function EnergyView({
   const parsed: ParsedCsv | null = activeCase?.parsed ?? null;
 
   const summary = useSummaryReport(cases, activeCase);
-  const legacyEndUses = useMemo(() => (parsed ? findEnergyEndUses(parsed) : []), [parsed]);
+  const theme = useMemo(() => chartTheme(), []);
+  const legacyEndUses = useMemo(
+    () => (parsed ? findEnergyEndUses(parsed, theme) : []),
+    [parsed, theme]
+  );
   const legacyUnmet = useMemo(() => (parsed ? findUnmetHours(parsed) : []), [parsed]);
 
   const endUses: EndUseSeries[] = useMemo(() => {
     if (summary) {
       return summary.endUses
         .filter((eu) => eu.monthly.some((v) => v !== 0))
-        .map((eu) => ({ label: eu.label, color: endUseColor(eu.label), monthly: eu.monthly }));
+        .map((eu) => ({ label: eu.label, color: endUseColor(eu.label, theme), monthly: eu.monthly }));
     }
     if (!parsed) return [];
     return legacyEndUses.map((eu) => ({
@@ -242,7 +247,7 @@ export function EnergyView({
       color: eu.color,
       monthly: aggregateMonthlySum(parsed, eu.varIdx),
     }));
-  }, [summary, parsed, legacyEndUses]);
+  }, [summary, parsed, legacyEndUses, theme]);
 
   const chartOption = useMemo(() => {
     if (endUses.length === 0) return null;
@@ -263,9 +268,9 @@ export function EnergyView({
       tooltip: {
         trigger: "axis" as const,
         axisPointer: { type: "shadow" as const },
-        backgroundColor: "#1a1b26",
-        borderColor: "#414868",
-        textStyle: { color: "#a9b1d6", fontSize: 12 },
+        backgroundColor: theme.panel,
+        borderColor: theme.border,
+        textStyle: { color: theme.text, fontSize: 12 },
         formatter: (paramsRaw: unknown): string => {
           if (!Array.isArray(paramsRaw) || paramsRaw.length === 0) return "";
           const params = paramsRaw as Array<{
@@ -288,32 +293,32 @@ export function EnergyView({
       legend: {
         type: "scroll" as const,
         top: 0,
-        textStyle: { color: "#a9b1d6", fontSize: 11 },
-        pageIconColor: "#7aa2f7",
-        pageTextStyle: { color: "#a9b1d6" },
+        textStyle: { color: theme.secondary, fontSize: 11 },
+        pageIconColor: theme.accent,
+        pageTextStyle: { color: theme.secondary },
       },
       grid: { top: 50, left: 60, right: 20, bottom: 36, containLabel: false },
       xAxis: {
         type: "category" as const,
         data: MONTH_NAMES,
-        axisLabel: { color: "#a9b1d6", fontSize: 11 },
-        axisLine: { lineStyle: { color: "#414868" } },
-        axisTick: { lineStyle: { color: "#414868" } },
+        axisLabel: { color: theme.secondary, fontSize: 11 },
+        axisLine: { lineStyle: { color: theme.border } },
+        axisTick: { lineStyle: { color: theme.border } },
       },
       yAxis: {
         type: "value" as const,
         name: unit,
-        nameTextStyle: { color: "#a9b1d6", fontSize: 11 },
+        nameTextStyle: { color: theme.secondary, fontSize: 11 },
         axisLabel: {
-          color: "#a9b1d6",
+          color: theme.secondary,
           fontSize: 11,
           formatter: (v: number) => v >= 1000 ? `${(v / 1000).toFixed(0)}k` : String(v),
         },
-        splitLine: { lineStyle: { color: "#2d3149" } },
+        splitLine: { lineStyle: { color: theme.border } },
       },
       series,
     };
-  }, [endUses, unitSystem]);
+  }, [endUses, unitSystem, theme]);
 
   const annualSummary = useMemo(() => {
     if (endUses.length === 0) return [];

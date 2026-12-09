@@ -35,8 +35,6 @@ pub const TAG: &str = "uncertain";
 /// Top-level sections whose numbers are run settings, not model inputs.
 const SETTINGS_SECTIONS: [&str; 2] = ["parametrics", "uncertainty"];
 
-/// A full-factorial design refuses more runs than this unless `max_runs` is raised.
-pub const DEFAULT_MAX_RUNS: usize = 500;
 /// Seed used when the model and the command line give none.
 pub const DEFAULT_SEED: u64 = 1;
 /// Runs per Latin hypercube block when sampling until cancelled.
@@ -67,7 +65,8 @@ pub struct UncertaintySettings {
     /// Random seed for `lhs`. Default 1. The same seed gives the same runs.
     #[serde(default)]
     pub seed: Option<u64>,
-    /// A full-factorial design refuses more runs than this. Default 500.
+    /// If set, a full-factorial design with more runs than this is refused.
+    /// No limit by default.
     #[serde(default)]
     pub max_runs: Option<usize>,
     /// Runs per Latin hypercube block when `samples: unlimited`. Default 20.
@@ -575,7 +574,7 @@ pub struct Design {
 
 impl Design {
     /// Resolve the settings against the inputs. Refuses a full factorial above
-    /// `max_runs`.
+    /// `max_runs` when one is set.
     pub fn new(
         inputs: Vec<UncertainInput>,
         settings: &UncertaintySettings,
@@ -585,13 +584,12 @@ impl Design {
                  `!uncertain { value: …, min: …, max: … }`");
         }
         let n = inputs.len();
-        let max_runs = settings.max_runs.unwrap_or(DEFAULT_MAX_RUNS);
-        if settings.mode == Mode::Factorial {
+        if let (Mode::Factorial, Some(max_runs)) = (settings.mode, settings.max_runs) {
             let runs = 3f64.powi(n as i32);
             if runs > max_runs as f64 {
                 return err(format!(
                     "a full factorial over {n} uncertain inputs is 3^{n} = {runs} runs, more than \
-                     max_runs = {max_runs}; use mode lhs, or raise max_runs"
+                     max_runs = {max_runs}; use mode lhs, or raise or remove max_runs"
                 ));
             }
         }
@@ -1487,11 +1485,28 @@ simulation:
             inputs,
             &UncertaintySettings {
                 mode: Mode::Factorial,
+                max_runs: Some(500),
                 ..Default::default()
             },
         )
         .unwrap_err();
         assert!(e.0.contains("2187"), "{e}");
+    }
+
+    #[test]
+    fn factorial_has_no_run_limit_by_default() {
+        let inputs = (0..7)
+            .map(|i| input(&format!("x{i}"), 0.5, 0.0, 1.0))
+            .collect();
+        let d = Design::new(
+            inputs,
+            &UncertaintySettings {
+                mode: Mode::Factorial,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(d.runs().count(), 2187);
     }
 
     #[test]

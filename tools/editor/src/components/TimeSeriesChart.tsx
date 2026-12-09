@@ -13,6 +13,7 @@ import { CanvasRenderer } from "echarts/renderers";
 import type { ParsedCsv, AggregationMode } from "../lib/csv";
 import { aggregateData } from "../lib/csv";
 import { convertValue, getDisplayUnit, type UnitSystem } from "../lib/units";
+import { chartTheme, seriesPalette, withAlpha } from "../lib/chart-theme";
 
 echarts.use([
   LineChart,
@@ -23,14 +24,6 @@ echarts.use([
   ToolboxComponent,
   CanvasRenderer,
 ]);
-
-// Consistent colors for up to 20 series
-const SERIES_COLORS = [
-  "#7aa2f7", "#9ece6a", "#f7768e", "#e0af68", "#7dcfff",
-  "#bb9af7", "#ff9e64", "#73daca", "#c0caf5", "#2ac3de",
-  "#b4f9f8", "#ff007c", "#ffc777", "#c3e88d", "#89ddff",
-  "#82aaff", "#ff5370", "#f78c6c", "#ffcb6b", "#c792ea",
-];
 
 interface TimeSeriesChartProps {
   parsed: ParsedCsv;
@@ -46,6 +39,7 @@ export function TimeSeriesChart({
   unitSystem = "SI",
 }: TimeSeriesChartProps) {
   const chartRef = useRef<ReactEChartsCore>(null);
+  const theme = useMemo(() => chartTheme(), []);
   const indices = useMemo(
     () => Array.from(selectedVarIndices),
     [selectedVarIndices]
@@ -70,6 +64,8 @@ export function TimeSeriesChart({
   );
 
   const option = useMemo(() => {
+    const t = theme;
+    const seriesColors = seriesPalette(t);
     if (indices.length === 0) {
       return {
         graphic: {
@@ -78,7 +74,7 @@ export function TimeSeriesChart({
           top: "center",
           style: {
             text: "Select variables from the left panel to chart",
-            fill: "#565f89",
+            fill: t.muted,
             fontSize: 14,
           },
         },
@@ -106,18 +102,18 @@ export function TimeSeriesChart({
       position: i === 0 ? ("left" as const) : ("right" as const),
       offset: i > 1 ? (i - 1) * 60 : 0,
       axisLabel: {
-        color: "#9aa5ce",
+        color: t.secondary,
         fontSize: 10,
       },
       axisLine: {
         show: true,
-        lineStyle: { color: "#2f3146" },
+        lineStyle: { color: t.border },
       },
       splitLine: {
-        lineStyle: { color: "#2f3146", type: "dashed" as const },
+        lineStyle: { color: t.border, type: "dashed" as const },
       },
       nameTextStyle: {
-        color: "#9aa5ce",
+        color: t.secondary,
         fontSize: 11,
       },
     }));
@@ -139,7 +135,7 @@ export function TimeSeriesChart({
       const data = unitSystem === "IP" && siUnit
         ? rawData.map((val) => convertValue(val, siUnit, unitSystem))
         : rawData;
-      const color = SERIES_COLORS[colorIdx % SERIES_COLORS.length];
+      const color = seriesColors[colorIdx % seriesColors.length];
       colorIdx++;
 
       return {
@@ -161,9 +157,9 @@ export function TimeSeriesChart({
       animation: false,
       tooltip: {
         trigger: "axis" as const,
-        backgroundColor: "#1f2033",
-        borderColor: "#2f3146",
-        textStyle: { color: "#c0caf5", fontSize: 11 },
+        backgroundColor: t.panel,
+        borderColor: t.border,
+        textStyle: { color: t.text, fontSize: 11 },
         axisPointer: { type: "cross" as const },
         confine: true,
         valueFormatter: (value: unknown) => {
@@ -181,10 +177,10 @@ export function TimeSeriesChart({
         show: indices.length <= 10,
         type: "scroll" as const,
         bottom: 40,
-        textStyle: { color: "#9aa5ce", fontSize: 10 },
-        pageTextStyle: { color: "#9aa5ce" },
-        pageIconColor: "#7aa2f7",
-        pageIconInactiveColor: "#565f89",
+        textStyle: { color: t.secondary, fontSize: 10 },
+        pageTextStyle: { color: t.secondary },
+        pageIconColor: t.accent,
+        pageIconInactiveColor: t.muted,
         formatter: (name: string) => {
           // Shorten legend: show "Component:var" truncated
           return name.length > 40 ? name.slice(0, 37) + "..." : name;
@@ -201,12 +197,12 @@ export function TimeSeriesChart({
         type: "category" as const,
         data: labels,
         axisLabel: {
-          color: "#9aa5ce",
+          color: t.secondary,
           fontSize: 10,
           rotate: 0,
           interval: "auto" as const,
         },
-        axisLine: { lineStyle: { color: "#2f3146" } },
+        axisLine: { lineStyle: { color: t.border } },
       },
       yAxis,
       series: seriesConfig,
@@ -221,14 +217,14 @@ export function TimeSeriesChart({
           xAxisIndex: 0,
           bottom: 5,
           height: 20,
-          borderColor: "#2f3146",
-          backgroundColor: "#1a1b26",
-          fillerColor: "rgba(122, 162, 247, 0.15)",
-          handleStyle: { color: "#7aa2f7" },
-          textStyle: { color: "#9aa5ce", fontSize: 10 },
+          borderColor: t.border,
+          backgroundColor: t.background,
+          fillerColor: withAlpha(t.accent, 0.15),
+          handleStyle: { color: t.accent },
+          textStyle: { color: t.secondary, fontSize: 10 },
           dataBackground: {
-            lineStyle: { color: "#3d59a1" },
-            areaStyle: { color: "rgba(122, 162, 247, 0.1)" },
+            lineStyle: { color: t.accentDim },
+            areaStyle: { color: withAlpha(t.accent, 0.1) },
           },
         },
       ],
@@ -238,15 +234,15 @@ export function TimeSeriesChart({
         feature: {
           dataZoom: {
             yAxisIndex: "none" as const,
-            iconStyle: { borderColor: "#9aa5ce" },
+            iconStyle: { borderColor: t.secondary },
           },
-          restore: { iconStyle: { borderColor: "#9aa5ce" } },
+          restore: { iconStyle: { borderColor: t.secondary } },
         },
-        iconStyle: { borderColor: "#565f89" },
-        emphasis: { iconStyle: { borderColor: "#7aa2f7" } },
+        iconStyle: { borderColor: t.muted },
+        emphasis: { iconStyle: { borderColor: t.accent } },
       },
     };
-  }, [parsed, indices, labels, series, unitSystem]);
+  }, [parsed, indices, labels, series, unitSystem, theme]);
 
   return (
     <div className="chart-container">
