@@ -3853,6 +3853,18 @@ pub(crate) fn simulate_model(
                             (&zone_heating_setpoints, &zone_cooling_setpoints),
                             |(heat, cool)| (heat, cool),
                         );
+                    // Constant setpoints are validated before the run; a
+                    // schedule can still cross them, which E+ also stops on.
+                    if let Some((zone, heat, cool)) = scheduled_sp
+                        .as_ref()
+                        .and_then(|(heat, cool)| crossed_setpoint(heat, cool))
+                    {
+                        let now = openbse_envelope::diagnostics::StepTime::from_ctx(&ctx);
+                        let msg = openbse_envelope::diagnostics::crossed_setpoints_message(
+                            &zone, heat, cool, now,
+                        );
+                        return Err(stop_on_severe(&mut validation, &err_path, vec![msg]));
+                    }
                     // Radiant panels meet the zone's load to setpoint (#167):
                     // the predictor's load to start, then the load still
                     // unmet after each envelope solve. Controlled on the
@@ -8554,6 +8566,22 @@ impl ZoneSetpointSchedules {
     }
 }
 
+/// The first zone, by name, whose heating setpoint is above its cooling setpoint.
+fn crossed_setpoint(
+    heat: &HashMap<String, f64>,
+    cool: &HashMap<String, f64>,
+) -> Option<(String, f64, f64)> {
+    let mut crossed: Vec<(String, f64, f64)> = heat
+        .iter()
+        .filter_map(|(zone, &h)| {
+            let c = *cool.get(zone)?;
+            (h > c).then(|| (zone.clone(), h, c))
+        })
+        .collect();
+    crossed.sort_by(|a, b| a.0.cmp(&b.0));
+    crossed.into_iter().next()
+}
+
 /// (Heating, cooling) setpoints in force at one timestep: the constant
 /// thermostat values for each zone, overridden by its schedules at this hour
 /// and date. Returns `None` when no zone has a schedule, so the caller keeps
@@ -8638,6 +8666,21 @@ fn month_day_from_hour(hour_of_year: u32, dims: &[u32; 12]) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crossed_setpoint_finds_heating_above_cooling() {
+        let map = |pairs: &[(&str, f64)]| -> HashMap<String, f64> {
+            pairs.iter().map(|(z, v)| (z.to_string(), *v)).collect()
+        };
+        let heat = map(&[("A", 20.0), ("B", 25.0), ("C", 24.0)]);
+        let cool = map(&[("A", 24.0), ("B", 24.0), ("C", 24.0)]);
+        assert_eq!(
+            crossed_setpoint(&heat, &cool),
+            Some(("B".to_string(), 25.0, 24.0))
+        );
+        let heat = map(&[("A", 20.0), ("C", 24.0)]);
+        assert_eq!(crossed_setpoint(&heat, &cool), None);
+    }
 
     #[test]
     fn unmet_hours_read_the_thermostat_not_a_default() {
