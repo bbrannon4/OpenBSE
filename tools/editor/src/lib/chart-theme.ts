@@ -1,3 +1,6 @@
+import { useContext, useMemo } from "react";
+import { ThemeContext } from "./theme";
+
 /**
  * Chart colours from the editor's theme variables on `:root`, so ECharts
  * (which draws on a canvas and can't use `var(--…)`) follows the theme.
@@ -24,6 +27,8 @@ export interface ChartTheme {
   pink: string;
   gold: string;
   olive: string;
+  /** Lines drawn along the edges of 3D surfaces */
+  edge3d: string;
 }
 
 export function chartTheme(): ChartTheme {
@@ -50,6 +55,7 @@ export function chartTheme(): ChartTheme {
     pink: v("--pink", "#ff007c"),
     gold: v("--gold", "#d4a95a"),
     olive: v("--olive", "#73a35a"),
+    edge3d: v("--edge-3d", "#1a1b26"),
   };
 }
 
@@ -72,4 +78,13 @@ export function withAlpha(color: string, alpha: number): string {
   if (hex.length === 3) hex = hex.split("").map((c) => c + c).join("");
   const n = parseInt(hex, 16);
   return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+/** The chart colours for the theme in use; recomputed when the theme changes. */
+export function useChartTheme(): ChartTheme {
+  const theme = useContext(ThemeContext);
+  return useMemo(() => {
+    void theme;
+    return chartTheme();
+  }, [theme]);
 }

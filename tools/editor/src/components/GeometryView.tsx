@@ -1,3 +1,4 @@
+import { useChartTheme } from "../lib/chart-theme";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
 import { OrbitControls, PerspectiveCamera } from "@react-three/drei";
@@ -6,7 +7,6 @@ import { modelGeometry, polygonArea, triangulate, type ModelSurface, type Surfac
 import type { Model } from "../lib/yaml-doc";
 import { CompassUpdater } from "./ComfortView";
 
-const BACKGROUND = "#1a1b26";
 
 type ColorBy = "type" | "zone" | "boundary";
 
@@ -50,6 +50,7 @@ const KIND_LABEL: Record<SurfaceKind, string> = {
 
 /** Model › Geometry: a read-only 3D view of the surfaces in the model. */
 export function GeometryView({ model }: { model: Model }) {
+  const theme = useChartTheme();
   const geometry = useMemo(() => modelGeometry(model), [model]);
   const zones = useMemo(
     () => [...new Set(geometry.surfaces.map((s) => s.zone).filter((z): z is string => z !== null))],
@@ -169,7 +170,7 @@ export function GeometryView({ model }: { model: Model }) {
       <div className="comfort-stage">
         <Canvas onPointerMissed={() => setSelected(null)}>
           <PerspectiveCamera makeDefault fov={40} near={0.1} far={5000} />
-          <color attach="background" args={[BACKGROUND]} />
+          <color attach="background" args={[theme.background]} />
           <ambientLight intensity={1.6} />
           <directionalLight position={[-40, 80, 60]} intensity={1.8} />
           <directionalLight position={[50, 30, -40]} intensity={0.6} />
@@ -193,8 +194,8 @@ export function GeometryView({ model }: { model: Model }) {
 
         <div className="comfort-compass" ref={compass} title="North (+Y)">
           <svg viewBox="0 0 40 40" width="40" height="40" aria-label="North arrow">
-            <polygon points="20,3 27,26 20,21 13,26" fill="#c0caf5" />
-            <text x="20" y="37" textAnchor="middle" fontSize="9" fill="#c0caf5">
+            <polygon points="20,3 27,26 20,21 13,26" style={{ fill: "var(--text-primary)" }} />
+            <text x="20" y="37" textAnchor="middle" fontSize="9" style={{ fill: "var(--text-primary)" }}>
               N
             </text>
           </svg>
@@ -301,6 +302,7 @@ function SurfaceMesh({
 }
 
 function Edges({ surfaces }: { surfaces: ModelSurface[] }) {
+  const edge = useChartTheme().edge3d;
   const geom = useMemo(() => {
     const pts: number[] = [];
     for (const s of surfaces) {
@@ -313,7 +315,7 @@ function Edges({ surfaces }: { surfaces: ModelSurface[] }) {
   useEffect(() => () => geom.dispose(), [geom]);
   return (
     <lineSegments geometry={geom}>
-      <lineBasicMaterial color="#1a1b26" transparent opacity={0.7} />
+      <lineBasicMaterial color={edge} transparent opacity={0.7} />
     </lineSegments>
   );
 }

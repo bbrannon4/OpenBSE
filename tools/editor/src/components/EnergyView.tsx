@@ -13,7 +13,7 @@ import type { ResultCase } from "../App";
 import type { UnitSystem } from "../lib/units";
 import type { CsvVariable, ParsedCsv } from "../lib/csv";
 import { parseSummaryCsv, summaryPathFor, type SummaryReport } from "../lib/summary-csv";
-import { chartTheme, type ChartTheme } from "../lib/chart-theme";
+import { useChartTheme, type ChartTheme } from "../lib/chart-theme";
 
 echarts.use([BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer]);
 
@@ -228,7 +228,7 @@ export function EnergyView({
   const parsed: ParsedCsv | null = activeCase?.parsed ?? null;
 
   const summary = useSummaryReport(cases, activeCase);
-  const theme = useMemo(() => chartTheme(), []);
+  const theme = useChartTheme();
   const legacyEndUses = useMemo(
     () => (parsed ? findEnergyEndUses(parsed, theme) : []),
     [parsed, theme]

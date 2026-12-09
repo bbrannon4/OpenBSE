@@ -58,6 +58,11 @@ export function HelpDialog({ open, onClose }: HelpDialogProps) {
                 and runs the model.
               </li>
             </ol>
+            <p>
+              The buttons at the top right switch units (SI or IP) and the theme:
+              <strong> ◐</strong> follows the system, <strong>☀</strong> is light and
+              <strong> ☾</strong> is dark. Both choices are remembered.
+            </p>
           </section>
 
           <section className="help-section">
