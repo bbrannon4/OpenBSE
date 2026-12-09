@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
+import { ThemeContext } from "../lib/theme";
 import ReactEChartsCore from "echarts-for-react/lib/core";
 import * as echarts from "echarts/core";
 import { BarChart, CustomChart, LineChart, ScatterChart } from "echarts/charts";
@@ -146,7 +147,11 @@ interface ResultsProps {
 
 /** Charts and the per-run table of the latest analysis. */
 export function UncertaintyResults({ summary, runs }: ResultsProps) {
-  const colors = useMemo(() => themeColors(), []);
+  const theme = useContext(ThemeContext);
+  const colors = useMemo(() => {
+    void theme;
+    return themeColors();
+  }, [theme]);
   const mode = (summary && summaryMeta(summary, "Mode")) ?? "oat";
   const live = useMemo(() => (runs ? liveOutputs(runs) : []), [runs]);
   const outputNames = runs ? live.map((k) => runs.outputNames[k]) : [];

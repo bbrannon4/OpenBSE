@@ -73,30 +73,31 @@ export interface SeparatedHvacGraphs {
 /*  Color map                                                          */
 /* ------------------------------------------------------------------ */
 
+/** Node colours as CSS variables, so they follow the theme. */
 export const NODE_COLORS: Record<HvacNodeType, string> = {
-  oa_intake: "#7dcfff",
-  fan: "#9aa5ce",
-  heating_coil: "#ff9e64",
-  cooling_coil: "#7aa2f7",
-  heat_recovery: "#2ac3de",
-  humidifier: "#b4f9f8",
-  duct: "#565f89",
-  evap_cooler: "#73daca",
-  external_air: "#a9b1d6",
-  vrf_outdoor: "#bb9af7",
-  vrf_indoor: "#c0caf5",
-  radiant_panel: "#ff9e64",
-  zone: "#9ece6a",
-  terminal: "#e0af68",
-  pump: "#bb9af7",
-  boiler: "#f7768e",
-  chiller: "#7aa2f7",
-  cooling_tower: "#7dcfff",
-  heat_exchanger: "#2ac3de",
-  thermal_storage: "#e0af68",
-  gshp: "#2ac3de",
-  external_plant: "#a9b1d6",
-  coil_load: "#e0af68",
+  oa_intake: "var(--cyan)",
+  fan: "var(--text-secondary)",
+  heating_coil: "var(--orange)",
+  cooling_coil: "var(--accent)",
+  heat_recovery: "var(--sky)",
+  humidifier: "var(--ice)",
+  duct: "var(--text-muted)",
+  evap_cooler: "var(--teal)",
+  external_air: "var(--text-secondary)",
+  vrf_outdoor: "var(--magenta)",
+  vrf_indoor: "var(--text-primary)",
+  radiant_panel: "var(--orange)",
+  zone: "var(--green)",
+  terminal: "var(--yellow)",
+  pump: "var(--magenta)",
+  boiler: "var(--red)",
+  chiller: "var(--accent)",
+  cooling_tower: "var(--cyan)",
+  heat_exchanger: "var(--sky)",
+  thermal_storage: "var(--yellow)",
+  gshp: "var(--sky)",
+  external_plant: "var(--text-secondary)",
+  coil_load: "var(--yellow)",
 };
 
 /* ------------------------------------------------------------------ */
@@ -204,11 +205,11 @@ function nextId(prefix: string): string {
 /*  Edge styles                                                        */
 /* ------------------------------------------------------------------ */
 
-const AIR_EDGE = { stroke: "#7dcfff", strokeWidth: 2 };
-const ZONE_EDGE = { stroke: "#9ece6a", strokeWidth: 2 };
-const PLANT_EDGE = { stroke: "#bb9af7", strokeWidth: 2 };
+const AIR_EDGE = { stroke: "var(--cyan)", strokeWidth: 2 };
+const ZONE_EDGE = { stroke: "var(--green)", strokeWidth: 2 };
+const PLANT_EDGE = { stroke: "var(--magenta)", strokeWidth: 2 };
 const COIL_LOAD_EDGE = {
-  stroke: "#e0af68", strokeWidth: 1.5, strokeDasharray: "6 3",
+  stroke: "var(--yellow)", strokeWidth: 1.5, strokeDasharray: "6 3",
 };
 
 /* ------------------------------------------------------------------ */

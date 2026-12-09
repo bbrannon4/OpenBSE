@@ -22,12 +22,49 @@
   --pink: #ff007c;
   --gold: #d4a95a;
   --olive: #73a35a;
+  /* Shadows, modal backdrops and the edges drawn on 3D surfaces */
+  --shadow: rgba(0, 0, 0, 0.4);
+  --backdrop: rgba(0, 0, 0, 0.6);
+  --edge-3d: #1a1b26;
+  color-scheme: dark;
 
   font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   font-size: 13px;
   line-height: 1.5;
   color: var(--text-primary);
   background-color: var(--bg-primary);
+}
+
+/* Light theme: the same roles as the dark theme. Accent and status colours are
+   darker so text in them keeps at least 4.5:1 contrast on the light backgrounds. */
+:root[data-theme="light"] {
+  --bg-primary: #f4f5f9;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #eceef4;
+  --bg-hover: #e2e5ef;
+  --bg-selected: #d3dbf3;
+  --text-primary: #1f2335;
+  --text-secondary: #474d6e;
+  --text-muted: #7c829f;
+  --accent: #2e5bd8;
+  --accent-dim: #d6e0fa;
+  --border: #d5d8e3;
+  --green: #3b7a1e;
+  --yellow: #8c5d00;
+  --red: #c4314b;
+  --cyan: #00739e;
+  --magenta: #7847bd;
+  --orange: #b0540f;
+  --teal: #157567;
+  --sky: #0a7fa3;
+  --ice: #2f8583;
+  --pink: #c2185b;
+  --gold: #87661c;
+  --olive: #4c7633;
+  --shadow: rgba(20, 25, 50, 0.16);
+  --backdrop: rgba(20, 25, 50, 0.35);
+  --edge-3d: #3a3f5c;
+  color-scheme: light;
 }
 
 * {

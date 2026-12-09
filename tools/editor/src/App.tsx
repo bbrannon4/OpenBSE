@@ -25,8 +25,10 @@ import { loadSettings, saveSettings, type UnitSystem } from "./lib/units";
 import { parseModel, serializeModel, type Model } from "./lib/yaml-doc";
 import { baseModel } from "./lib/uncertain";
 import { FIRST_PAGE, stageOf, type Stage, type ViewId } from "./lib/navigation";
+import { ThemeContext, useThemeSetting, type ThemeSetting } from "./lib/theme";
 import { useSimulationRun, type RunKind } from "./lib/useSimulationRun";
 import logoSvg from "./assets/logo.svg";
+import logoLightSvg from "./assets/logo-light.svg";
 import "./App.css";
 
 
@@ -39,6 +41,10 @@ export interface ResultCase {
   path: string;
   parsed: ParsedCsv | null;
 }
+
+const THEME_LABEL: Record<ThemeSetting, string> = { system: "System", light: "Light", dark: "Dark" };
+const THEME_ICON: Record<ThemeSetting, string> = { system: "◐", light: "☀", dark: "☾" };
+const NEXT_THEME: Record<ThemeSetting, ThemeSetting> = { system: "light", light: "dark", dark: "system" };
 
 function App() {
   const [classes, setClasses] = useState<ClassInfo[]>([]);
@@ -428,6 +434,7 @@ function App() {
     [loadAndParseCsv, goTo]
   );
 
+  const { setting: themeSetting, theme, cycle: cycleTheme } = useThemeSetting();
   const sim = useSimulationRun(filePath, dirty, handleSave, handleSimulationComplete);
 
   // ===== Menu events =====
@@ -482,10 +489,11 @@ function App() {
   );
 
   return (
+    <ThemeContext.Provider value={theme}>
     <div className="app">
       <header className="app-header app-header-stages">
         <div className="header-side">
-          <img src={logoSvg} alt="OpenBSE Workbench" className="header-logo" />
+          <img src={theme === "light" ? logoLightSvg : logoSvg} alt="OpenBSE Workbench" className="header-logo" />
           <OpenMenu
             items={[
               { label: "Project Folder...", hint: "Model and results together", onClick: handleOpenFolder },
@@ -506,6 +514,14 @@ function App() {
           >
             {unitSystem}
           </button>
+          <button
+            className="btn-header btn-theme-toggle"
+            onClick={cycleTheme}
+            title={`Theme: ${THEME_LABEL[themeSetting]} (click for ${THEME_LABEL[NEXT_THEME[themeSetting]]})`}
+            aria-label={`Theme: ${THEME_LABEL[themeSetting]}`}
+          >
+            {THEME_ICON[themeSetting]}
+          </button>
           <button className="btn-header btn-help" onClick={() => setHelpOpen(true)}
             title="Help &amp; usage guide">?</button>
         </div>
@@ -519,6 +535,7 @@ function App() {
       {/* Run › Simulation is the full-size version of this bar */}
       {view !== "run-simulation" && <SimulationPanel modelPath={filePath} sim={sim} />}
     </div>
+    </ThemeContext.Provider>
   );
 
   function renderView() {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { chartTheme, useChartTheme } from "../lib/chart-theme";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
@@ -48,7 +49,6 @@ const ANNUAL_METRICS: { key: AnnualMetric; label: string }[] = [
   { key: "max_operative", label: "Maximum operative temperature" },
 ];
 
-const BACKGROUND = "#1a1b26";
 
 type Mode = "hour" | "annual";
 type View = "3d" | "plan";
@@ -62,6 +62,7 @@ interface Props {
 }
 
 export function ComfortView({ modelPath, reloadKey, unitSystem }: Props) {
+  const theme = useChartTheme();
   const path = modelPath ? comfortPathFor(modelPath) : null;
   // Each load is tagged with its path so a result for a previous model is
   // never shown, and "loading" falls out of the tag instead of extra state.
@@ -293,7 +294,7 @@ export function ComfortView({ modelPath, reloadKey, unitSystem }: Props) {
           ) : (
             <OrthographicCamera makeDefault up={[0, 0, -1]} near={0.1} far={10000} />
           )}
-          <color attach="background" args={[BACKGROUND]} />
+          <color attach="background" args={[theme.background]} />
           {/* The model is Z-up; three.js is Y-up. */}
           <group rotation={[-Math.PI / 2, 0, 0]}>
             <Building data={data} zones={zones} showRoof={showRoof} />
@@ -306,8 +307,8 @@ export function ComfortView({ modelPath, reloadKey, unitSystem }: Props) {
 
         <div className="comfort-compass" ref={compass} title="North">
           <svg viewBox="0 0 40 40" width="40" height="40" aria-label="North arrow">
-            <polygon points="20,3 27,26 20,21 13,26" fill="#c0caf5" />
-            <text x="20" y="37" textAnchor="middle" fontSize="9" fill="#c0caf5">N</text>
+            <polygon points="20,3 27,26 20,21 13,26" style={{ fill: "var(--text-primary)" }} />
+            <text x="20" y="37" textAnchor="middle" fontSize="9" style={{ fill: "var(--text-primary)" }}>N</text>
           </svg>
         </div>
 
@@ -529,6 +530,7 @@ function bufferGeometry(positions: number[]): THREE.BufferGeometry {
 }
 
 function Building({ data, zones, showRoof }: { data: ComfortData; zones: number[]; showRoof: boolean }) {
+  const t = useChartTheme();
   const geoms = useMemo(() => {
     const g = surfaceGroups(data, zones, showRoof);
     return {
@@ -543,16 +545,16 @@ function Building({ data, zones, showRoof }: { data: ComfortData; zones: number[
   return (
     <>
       <mesh geometry={geoms.opaque} renderOrder={1}>
-        <meshBasicMaterial color="#9aa5ce" transparent opacity={0.07} side={THREE.DoubleSide} depthWrite={false} />
+        <meshBasicMaterial color={t.secondary} transparent opacity={0.07} side={THREE.DoubleSide} depthWrite={false} />
       </mesh>
       <mesh geometry={geoms.floor} renderOrder={0}>
-        <meshBasicMaterial color="#565f89" transparent opacity={0.18} side={THREE.DoubleSide} depthWrite={false} />
+        <meshBasicMaterial color={t.muted} transparent opacity={0.18} side={THREE.DoubleSide} depthWrite={false} />
       </mesh>
       <mesh geometry={geoms.glass} renderOrder={2}>
-        <meshBasicMaterial color="#7dcfff" transparent opacity={0.28} side={THREE.DoubleSide} depthWrite={false} />
+        <meshBasicMaterial color={t.cyan} transparent opacity={0.28} side={THREE.DoubleSide} depthWrite={false} />
       </mesh>
       <lineSegments geometry={geoms.edges}>
-        <lineBasicMaterial color="#565f89" transparent opacity={0.8} />
+        <lineBasicMaterial color={t.muted} transparent opacity={0.8} />
       </lineSegments>
     </>
   );
@@ -850,7 +852,8 @@ async function composePng(
   out.height = source.height + footer;
   const ctx = out.getContext("2d");
   if (!ctx) throw new Error("2D canvas unavailable");
-  ctx.fillStyle = BACKGROUND;
+  const t = chartTheme();
+  ctx.fillStyle = t.background;
   ctx.fillRect(0, 0, out.width, out.height);
   ctx.drawImage(source, 0, 0);
 
@@ -859,7 +862,7 @@ async function composePng(
   ctx.save();
   ctx.translate(px(36), px(36));
   ctx.rotate(-opts.bearing);
-  ctx.fillStyle = "#c0caf5";
+  ctx.fillStyle = t.text;
   ctx.beginPath();
   ctx.moveTo(0, px(-17));
   ctx.lineTo(px(7), px(6));
@@ -874,13 +877,13 @@ async function composePng(
 
   const y0 = source.height;
   ctx.textAlign = "left";
-  ctx.fillStyle = "#c0caf5";
+  ctx.fillStyle = t.text;
   ctx.font = `600 ${px(14)}px sans-serif`;
   ctx.fillText(opts.title, px(16), y0 + px(24));
-  ctx.fillStyle = "#9aa5ce";
+  ctx.fillStyle = t.secondary;
   ctx.font = `${px(12)}px sans-serif`;
   ctx.fillText(opts.caption, px(16), y0 + px(44));
-  ctx.fillStyle = "#565f89";
+  ctx.fillStyle = t.muted;
   ctx.font = `${px(11)}px sans-serif`;
   ctx.fillText(
     "Zone air is well mixed: colours show radiant and solar variation only, not a CFD air-temperature field.",
@@ -895,7 +898,7 @@ async function composePng(
   opts.scale.stops.forEach((c, k) => grad.addColorStop(k / (opts.scale.stops.length - 1), c));
   ctx.fillStyle = grad;
   ctx.fillRect(barX, barY, barW, px(12));
-  ctx.fillStyle = "#9aa5ce";
+  ctx.fillStyle = t.secondary;
   ctx.font = `${px(11)}px sans-serif`;
   ctx.textAlign = "left";
   ctx.fillText(`≤ ${opts.format(opts.scale.min)}`, barX, barY + px(28));

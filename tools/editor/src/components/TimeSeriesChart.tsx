@@ -8,12 +8,13 @@ import {
   LegendComponent,
   DataZoomComponent,
   ToolboxComponent,
+  GraphicComponent,
 } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
 import type { ParsedCsv, AggregationMode } from "../lib/csv";
 import { aggregateData } from "../lib/csv";
 import { convertValue, getDisplayUnit, type UnitSystem } from "../lib/units";
-import { chartTheme, seriesPalette, withAlpha } from "../lib/chart-theme";
+import { useChartTheme, seriesPalette, withAlpha } from "../lib/chart-theme";
 
 echarts.use([
   LineChart,
@@ -22,6 +23,7 @@ echarts.use([
   LegendComponent,
   DataZoomComponent,
   ToolboxComponent,
+  GraphicComponent,
   CanvasRenderer,
 ]);
 
@@ -39,7 +41,7 @@ export function TimeSeriesChart({
   unitSystem = "SI",
 }: TimeSeriesChartProps) {
   const chartRef = useRef<ReactEChartsCore>(null);
-  const theme = useMemo(() => chartTheme(), []);
+  const theme = useChartTheme();
   const indices = useMemo(
     () => Array.from(selectedVarIndices),
     [selectedVarIndices]

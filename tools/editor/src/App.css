@@ -659,7 +659,7 @@ input[type="number"]::-webkit-outer-spin-button {
   border-top: none;
   border-radius: 0 0 4px 4px;
   z-index: 10;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 4px 12px var(--shadow);
 }
 
 .combobox-option {
@@ -687,7 +687,7 @@ input[type="number"]::-webkit-outer-spin-button {
 /* Invalid cross-reference highlight */
 .field-invalid {
   border-color: var(--red) !important;
-  box-shadow: 0 0 0 1px rgba(255, 85, 85, 0.3) !important;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--red) 30%, transparent) !important;
 }
 
 /* ===== Nested Array Editor ===== */
@@ -1004,15 +1004,15 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .sim-status-running {
   color: var(--yellow);
-  background: rgba(241, 250, 140, 0.15);
+  background: color-mix(in srgb, var(--yellow) 15%, transparent);
 }
 .sim-status-success {
   color: var(--green, #50fa7b);
-  background: rgba(80, 250, 123, 0.15);
+  background: color-mix(in srgb, var(--green) 15%, transparent);
 }
 .sim-status-error {
   color: var(--red);
-  background: rgba(255, 85, 85, 0.15);
+  background: color-mix(in srgb, var(--red) 15%, transparent);
 }
 
 .simulation-output {
@@ -1083,7 +1083,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .results-loaded-badge {
   font-size: 11px;
   color: var(--green);
-  background: rgba(158, 206, 106, 0.12);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
   padding: 2px 8px;
   border-radius: 10px;
   max-width: 200px;
@@ -1179,7 +1179,7 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .results-error-bar {
   padding: 4px 16px;
-  background: rgba(255, 85, 85, 0.1);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
   color: var(--red);
   font-size: 12px;
   border-bottom: 1px solid var(--border);
@@ -1187,7 +1187,7 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .results-loading-bar {
   padding: 4px 16px;
-  background: rgba(241, 250, 140, 0.1);
+  background: color-mix(in srgb, var(--yellow) 10%, transparent);
   color: var(--yellow);
   font-size: 12px;
   border-bottom: 1px solid var(--border);
@@ -1203,7 +1203,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .results-loading-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(26, 27, 38, 0.75);
+  background: color-mix(in srgb, var(--bg-primary) 75%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1492,7 +1492,7 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--bg-hover);
 }
 .var-item.selected {
-  background: rgba(122, 162, 247, 0.08);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .var-item input[type="checkbox"] {
@@ -1526,7 +1526,7 @@ input[type="number"]::-webkit-outer-spin-button {
   border-radius: 6px;
   padding: 4px 0;
   min-width: 140px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 4px 16px var(--shadow);
 }
 
 .var-context-item {
@@ -1693,13 +1693,13 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hvac-badge-water {
-  background: rgba(122, 162, 247, 0.15);
-  color: #7aa2f7;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
 }
 
 .hvac-badge-air {
-  background: rgba(125, 207, 255, 0.15);
-  color: #7dcfff;
+  background: color-mix(in srgb, var(--cyan) 15%, transparent);
+  color: var(--cyan);
 }
 
 /* ===== Network body layout ===== */
@@ -1848,7 +1848,7 @@ input[type="number"]::-webkit-outer-spin-button {
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 .hvac-node:hover {
-  box-shadow: 0 0 0 2px rgba(122, 162, 247, 0.3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .hvac-node-icon {
@@ -1952,7 +1952,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .help-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.6);
+  background: var(--backdrop);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1967,7 +1967,7 @@ input[type="number"]::-webkit-outer-spin-button {
   max-height: 80vh;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 16px 48px var(--shadow);
 }
 
 .help-header {
@@ -2298,11 +2298,11 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .parametric-best td {
-  background: rgba(158, 206, 106, 0.08);
+  background: color-mix(in srgb, var(--green) 8%, transparent);
 }
 
 .parametric-worst td {
-  background: rgba(247, 118, 142, 0.08);
+  background: color-mix(in srgb, var(--red) 8%, transparent);
 }
 
 .parametric-chart-header {
@@ -2747,12 +2747,12 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-shrink: 0;
 }
 
-.cat-site      { background: #1d4ed820; color: #60a5fa; }
-.cat-zone      { background: #16a34a20; color: #4ade80; }
-.cat-surface   { background: #b4530020; color: #fb923c; }
-.cat-component { background: #7c3aed20; color: #a78bfa; }
-.cat-building  { background: #0891b220; color: #22d3ee; }
-.cat-submeter  { background: #be185d20; color: #f472b6; }
+.cat-site      { background: color-mix(in srgb, var(--accent) 13%, transparent); color: var(--accent); }
+.cat-zone      { background: color-mix(in srgb, var(--green) 13%, transparent); color: var(--green); }
+.cat-surface   { background: color-mix(in srgb, var(--orange) 13%, transparent); color: var(--orange); }
+.cat-component { background: color-mix(in srgb, var(--magenta) 13%, transparent); color: var(--magenta); }
+.cat-building  { background: color-mix(in srgb, var(--cyan) 13%, transparent); color: var(--cyan); }
+.cat-submeter  { background: color-mix(in srgb, var(--pink) 13%, transparent); color: var(--pink); }
 
 /* ===== Energy View ===== */
 
@@ -2873,7 +2873,7 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .energy-unmet-stat.warn {
   border-color: var(--yellow);
-  background: rgba(224, 175, 104, 0.08);
+  background: color-mix(in srgb, var(--yellow) 8%, transparent);
 }
 
 .energy-unmet-label {
@@ -2989,7 +2989,7 @@ input[type="number"]::-webkit-outer-spin-button {
   bottom: 16px;
   width: 260px;
   padding: 10px 12px;
-  background: rgba(31, 32, 51, 0.92);
+  background: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 11px;
@@ -3031,7 +3031,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .comfort-warnings div {
-  background: rgba(31, 32, 51, 0.92);
+  background: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
   border: 1px solid var(--border);
   border-radius: 4px;
   padding: 4px 8px;
@@ -3043,7 +3043,7 @@ input[type="number"]::-webkit-outer-spin-button {
   pointer-events: none;
   min-width: 190px;
   padding: 8px 10px;
-  background: rgba(26, 27, 38, 0.96);
+  background: color-mix(in srgb, var(--bg-primary) 96%, transparent);
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 11px;
@@ -3171,7 +3171,7 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
   border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 8px 24px var(--shadow);
 }
 
 .comfort-picker-row {
@@ -3559,7 +3559,7 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
   border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 24px var(--shadow);
   display: flex;
   flex-direction: column;
 }
@@ -3711,7 +3711,7 @@ input[type="number"]::-webkit-outer-spin-button {
   left: 16px;
   bottom: 16px;
   padding: 8px 10px;
-  background: rgba(26, 27, 38, 0.85);
+  background: color-mix(in srgb, var(--bg-primary) 85%, transparent);
   border: 1px solid var(--border);
   border-radius: 6px;
   font-size: 12px;
@@ -3742,7 +3742,7 @@ input[type="number"]::-webkit-outer-spin-button {
   top: 12px;
   right: 16px;
   padding: 4px 10px;
-  background: rgba(26, 27, 38, 0.9);
+  background: color-mix(in srgb, var(--bg-primary) 90%, transparent);
   border: 1px solid var(--border);
   border-radius: 4px;
   font-size: 12px;

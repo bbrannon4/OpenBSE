@@ -18,6 +18,7 @@ import {
   type HvacGraph,
 } from "../lib/hvac-graph";
 import { getHvacIconSvg } from "../lib/hvac-icons";
+import { useChartTheme, withAlpha } from "../lib/chart-theme";
 
 /* ------------------------------------------------------------------ */
 /*  Dagre layout                                                       */
@@ -72,7 +73,7 @@ function applyDagreLayout(
 const HvacNode = memo(function HvacNode({
   data,
 }: NodeProps<Node<HvacNodeData>>) {
-  const color = NODE_COLORS[data.hvacType] ?? "#565f89";
+  const color = NODE_COLORS[data.hvacType] ?? "var(--text-muted)";
   const iconSvg = getHvacIconSvg(data.hvacType);
 
   const tooltip = Object.entries(data.properties)
@@ -131,6 +132,8 @@ interface HvacDiagramProps {
 }
 
 export function HvacDiagram({ graph, onNodeClick }: HvacDiagramProps) {
+  // Re-renders the minimap when the theme changes
+  const theme = useChartTheme();
   const { nodes: layoutNodes, edges: layoutEdges } = useMemo(() => {
     const laid = applyDagreLayout(graph.nodes, graph.edges);
     // Filter edges to only valid nodes
@@ -175,23 +178,30 @@ export function HvacDiagram({ graph, onNodeClick }: HvacDiagramProps) {
         nodesConnectable={false}
         elementsSelectable={true}
       >
-        <Background color="#2f3146" gap={20} size={1} />
+        <Background color="var(--border)" gap={20} size={1} />
         <Controls
           showInteractive={false}
-          style={{ background: "#1f2033", borderColor: "#2f3146" }}
+          style={{ background: "var(--bg-secondary)", borderColor: "var(--border)" }}
         />
         <MiniMap
           nodeColor={(node) => {
             const d = node.data as HvacNodeData;
-            return NODE_COLORS[d?.hvacType] ?? "#565f89";
+            return resolveCssColor(NODE_COLORS[d?.hvacType] ?? "var(--text-muted)");
           }}
           style={{
-            background: "#1a1b26",
-            border: "1px solid #2f3146",
+            background: "var(--bg-primary)",
+            border: "1px solid var(--border)",
           }}
-          maskColor="rgba(26, 27, 38, 0.7)"
+          maskColor={withAlpha(theme.background, 0.7)}
         />
       </ReactFlow>
     </div>
   );
+}
+
+/** The value of a `var(--name)` colour, for the minimap, which sets colours as SVG attributes. */
+function resolveCssColor(color: string): string {
+  const m = /^var\((--[\w-]+)\)$/.exec(color);
+  if (!m) return color;
+  return getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim() || color;
 }

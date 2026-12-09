@@ -20,6 +20,7 @@ import {
   type ParametricRun,
 } from "../lib/parametric";
 import { convertValue, getDisplayUnit, type UnitSystem } from "../lib/units";
+import { seriesPalette, useChartTheme, withAlpha } from "../lib/chart-theme";
 
 echarts.use([
   LineChart,
@@ -32,10 +33,6 @@ echarts.use([
   CanvasRenderer,
 ]);
 
-const RUN_COLORS = [
-  "#7aa2f7", "#9ece6a", "#f7768e", "#e0af68", "#7dcfff",
-  "#bb9af7", "#ff9e64", "#73daca", "#c0caf5", "#2ac3de",
-];
 
 type ViewMode = "summary" | "compare" | "sweep";
 
@@ -55,6 +52,8 @@ export function ParametricView({
   loadAndParseCsv,
   setCases,
 }: ParametricViewProps) {
+  const t = useChartTheme();
+  const runColors = useMemo(() => seriesPalette(t), [t]);
   const [viewMode, setViewMode] = useState<ViewMode>("summary");
   const [pickedVariable, setPickedVariable] = useState<string | null>(null);
   // Runs are selected unless the user unticks them; keyed by run name so the
@@ -187,7 +186,7 @@ export function ParametricView({
                 />
                 <span
                   className="parametric-run-color"
-                  style={{ background: RUN_COLORS[i % RUN_COLORS.length] }}
+                  style={{ background: runColors[i % runColors.length] }}
                 />
                 <span className="parametric-run-name">{run.name}</span>
                 {run.isBaseline && <span className="parametric-baseline-badge">base</span>}
@@ -445,6 +444,8 @@ function ComparisonChart({
   selectedVariable: string;
   unitSystem: UnitSystem;
 }) {
+  const t = useChartTheme();
+  const runColors = useMemo(() => seriesPalette(t), [t]);
   const [showStats, setShowStats] = useState(true);
   const option = useMemo(() => {
     // Get time labels from first parsed run
@@ -473,7 +474,7 @@ function ComparisonChart({
       series.push({
         name: run.name,
         data,
-        color: RUN_COLORS[runIdx % RUN_COLORS.length],
+        color: runColors[runIdx % runColors.length],
       });
     }
 
@@ -497,9 +498,9 @@ function ComparisonChart({
       animation: false,
       tooltip: {
         trigger: "axis" as const,
-        backgroundColor: "#1f2033",
-        borderColor: "#2f3146",
-        textStyle: { color: "#c0caf5", fontSize: 11 },
+        backgroundColor: t.panel,
+        borderColor: t.border,
+        textStyle: { color: t.text, fontSize: 11 },
         confine: true,
         valueFormatter: (value: unknown) => {
           if (typeof value !== "number" || !isFinite(value)) return String(value);
@@ -513,22 +514,22 @@ function ComparisonChart({
       legend: {
         show: true,
         bottom: 40,
-        textStyle: { color: "#9aa5ce", fontSize: 10 },
+        textStyle: { color: t.secondary, fontSize: 10 },
       },
       grid: { left: 60, right: 30, top: 30, bottom: 100 },
       xAxis: {
         type: "category" as const,
         data: labels,
-        axisLabel: { color: "#9aa5ce", fontSize: 10 },
-        axisLine: { lineStyle: { color: "#2f3146" } },
+        axisLabel: { color: t.secondary, fontSize: 10 },
+        axisLine: { lineStyle: { color: t.border } },
       },
       yAxis: {
         type: "value" as const,
         name: displayUnit,
-        axisLabel: { color: "#9aa5ce", fontSize: 10 },
-        axisLine: { show: true, lineStyle: { color: "#2f3146" } },
-        splitLine: { lineStyle: { color: "#2f3146", type: "dashed" as const } },
-        nameTextStyle: { color: "#9aa5ce", fontSize: 11 },
+        axisLabel: { color: t.secondary, fontSize: 10 },
+        axisLine: { show: true, lineStyle: { color: t.border } },
+        splitLine: { lineStyle: { color: t.border, type: "dashed" as const } },
+        nameTextStyle: { color: t.secondary, fontSize: 11 },
       },
       series: series.map((s) => ({
         name: s.name,
@@ -548,15 +549,15 @@ function ComparisonChart({
           xAxisIndex: 0,
           bottom: 5,
           height: 20,
-          borderColor: "#2f3146",
-          backgroundColor: "#1a1b26",
-          fillerColor: "rgba(122, 162, 247, 0.15)",
-          handleStyle: { color: "#7aa2f7" },
-          textStyle: { color: "#9aa5ce", fontSize: 10 },
+          borderColor: t.border,
+          backgroundColor: t.background,
+          fillerColor: withAlpha(t.accent, 0.15),
+          handleStyle: { color: t.accent },
+          textStyle: { color: t.secondary, fontSize: 10 },
         },
       ],
     };
-  }, [activeRuns, cases, selectedVariable, unitSystem, group.runs]);
+  }, [activeRuns, cases, selectedVariable, unitSystem, group.runs, t, runColors]);
 
   // Per-run stats for the stats table
   const runStats = useMemo(() => {
@@ -630,7 +631,7 @@ function ComparisonChart({
                     <td className="summary-var-name">
                       <span
                         className="parametric-run-color"
-                        style={{ background: RUN_COLORS[runIdx % RUN_COLORS.length], display: "inline-block", verticalAlign: "middle", marginRight: 6 }}
+                        style={{ background: runColors[runIdx % runColors.length], display: "inline-block", verticalAlign: "middle", marginRight: 6 }}
                       />
                       {m.runName}
                     </td>
@@ -664,6 +665,7 @@ function SweepChart({
   selectedVariable: string;
   unitSystem: UnitSystem;
 }) {
+  const t = useChartTheme();
   const [metric, setMetric] = useState<"mean" | "total" | "min" | "max">("mean");
 
   const option = useMemo(() => {
@@ -702,9 +704,9 @@ function SweepChart({
       animation: false,
       tooltip: {
         trigger: "item" as const,
-        backgroundColor: "#1f2033",
-        borderColor: "#2f3146",
-        textStyle: { color: "#c0caf5", fontSize: 11 },
+        backgroundColor: t.panel,
+        borderColor: t.border,
+        textStyle: { color: t.text, fontSize: 11 },
         formatter: (params: { value: [number, number] }) => {
           const [x, y] = params.value;
           return `${group.sweepParameter!.replace(/_/g, " ")}: ${x}<br/>${metric}: ${y.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${displayUnit}`;
@@ -714,37 +716,37 @@ function SweepChart({
       xAxis: {
         type: "value" as const,
         name: group.sweepParameter!.replace(/_/g, " "),
-        axisLabel: { color: "#9aa5ce", fontSize: 10 },
-        axisLine: { lineStyle: { color: "#2f3146" } },
-        nameTextStyle: { color: "#9aa5ce", fontSize: 11 },
+        axisLabel: { color: t.secondary, fontSize: 10 },
+        axisLine: { lineStyle: { color: t.border } },
+        nameTextStyle: { color: t.secondary, fontSize: 11 },
         nameLocation: "middle" as const,
         nameGap: 30,
       },
       yAxis: {
         type: "value" as const,
         name: `${metric} [${displayUnit}]`,
-        axisLabel: { color: "#9aa5ce", fontSize: 10 },
-        axisLine: { show: true, lineStyle: { color: "#2f3146" } },
-        splitLine: { lineStyle: { color: "#2f3146", type: "dashed" as const } },
-        nameTextStyle: { color: "#9aa5ce", fontSize: 11 },
+        axisLabel: { color: t.secondary, fontSize: 10 },
+        axisLine: { show: true, lineStyle: { color: t.border } },
+        splitLine: { lineStyle: { color: t.border, type: "dashed" as const } },
+        nameTextStyle: { color: t.secondary, fontSize: 11 },
       },
       series: [
         {
           type: "scatter" as const,
           data: dataPoints,
           symbolSize: 10,
-          itemStyle: { color: "#7aa2f7" },
+          itemStyle: { color: t.accent },
         },
         {
           type: "line" as const,
           data: dataPoints,
           showSymbol: false,
-          lineStyle: { width: 2, color: "#7aa2f7", type: "dashed" as const },
-          itemStyle: { color: "#7aa2f7" },
+          lineStyle: { width: 2, color: t.accent, type: "dashed" as const },
+          itemStyle: { color: t.accent },
         },
       ],
     };
-  }, [activeRuns, cases, selectedVariable, unitSystem, group, metric]);
+  }, [activeRuns, cases, selectedVariable, unitSystem, group, metric, t]);
 
   return (
     <div className="parametric-chart">
