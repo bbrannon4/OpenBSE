@@ -16,7 +16,6 @@ import {
   hourIndex,
   hourLabel,
   metricValue,
-  newellNormal,
   parseComfortData,
   ppd,
   SCALES,
@@ -29,6 +28,7 @@ import {
   type HourValues,
   type PointMetric,
 } from "../lib/comfort";
+import { triangulate } from "../lib/geometry";
 import type { UnitSystem } from "../lib/units";
 
 const HOUR_METRICS: { key: PointMetric; label: string }[] = [
@@ -498,22 +498,6 @@ function ZonePicker({
 
 // ─── Building geometry ──────────────────────────────────────────────────────
 
-function triangulate(verts: [number, number, number][]): number[] {
-  const n = new THREE.Vector3(...newellNormal(verts)).normalize();
-  const origin = new THREE.Vector3(...verts[0]);
-  const u = new THREE.Vector3(...verts[1]).sub(origin).normalize();
-  const v = new THREE.Vector3().crossVectors(n, u).normalize();
-  const contour = verts.map((p) => {
-    const d = new THREE.Vector3(...p).sub(origin);
-    return new THREE.Vector2(d.dot(u), d.dot(v));
-  });
-  const out: number[] = [];
-  for (const [a, b, c] of THREE.ShapeUtils.triangulateShape(contour, [])) {
-    out.push(...verts[a], ...verts[b], ...verts[c]);
-  }
-  return out;
-}
-
 /** With every zone shown, all surfaces are drawn (ungridded zones too, as context). */
 function surfaceVisible(data: ComfortData, zones: number[]): (s: ComfortSurface) => boolean {
   if (zones.length === data.zones.length) return () => true;
@@ -742,7 +726,7 @@ function CameraFit({ data, zones, view }: { data: ComfortData; zones: number[]; 
  * the ground, gives the bearing the viewer is facing; north sits at minus
  * that bearing on screen.
  */
-function CompassUpdater({ onBearing }: { onBearing: (rad: number) => void }) {
+export function CompassUpdater({ onBearing }: { onBearing: (rad: number) => void }) {
   const up = useMemo(() => new THREE.Vector3(), []);
   const fwd = useMemo(() => new THREE.Vector3(), []);
   useFrame(({ camera }) => {

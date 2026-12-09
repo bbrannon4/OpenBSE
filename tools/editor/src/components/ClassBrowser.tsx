@@ -54,12 +54,13 @@ const categoryOrder: { label: string; keys: string[] }[] = [
   },
   {
     label: "Output",
-    keys: ["outputs", "summary_report", "comfort_grid", "parametrics"],
+    keys: ["outputs", "summary_report", "comfort_grid"],
   },
 ];
 
-// Edited elsewhere (Simulation panel), so not listed as a class.
-const hiddenKeys = new Set(["weather_files"]);
+// Edited elsewhere, so not listed as a class: weather in the run bar,
+// parametric cases on Run › Parametric Runs.
+const hiddenKeys = new Set(["weather_files", "parametrics"]);
 
 const categorizedKeys = new Set(categoryOrder.flatMap((c) => c.keys));
 

@@ -52,19 +52,14 @@
 .header-filename {
   font-size: 13px;
   color: var(--text-secondary);
-  flex: 1;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .header-actions {
-  display: flex;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.header-open-actions {
   display: flex;
   gap: 4px;
   flex-shrink: 0;
@@ -1058,48 +1053,7 @@ input[type="number"]::-webkit-outer-spin-button {
   border: 1px solid var(--border);
 }
 
-/* ===== View Mode Tabs ===== */
-
-.view-mode-tabs {
-  display: flex;
-  flex-shrink: 0;
-  border-bottom: 2px solid var(--border);
-  margin-bottom: -1px;
-  gap: 0;
-}
-
-.view-tab {
-  padding: 6px 20px;
-  font-size: 13px;
-  font-weight: 500;
-  font-family: inherit;
-  background: transparent;
-  color: var(--text-muted);
-  border: none;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -2px;
-  cursor: pointer;
-  transition: color 0.15s, border-color 0.15s;
-  letter-spacing: 0.01em;
-}
-.view-tab:hover {
-  color: var(--text-primary);
-}
-.view-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  font-weight: 600;
-}
-
-/* ===== Header Results Status ===== */
-
-.header-results-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-  flex-shrink: 0;
-}
+/* ===== Results status (Results sub-bar) ===== */
 
 .results-loaded-badge {
   font-size: 11px;
@@ -3446,4 +3400,372 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--red);
   font-weight: 600;
   cursor: help;
+}
+
+/* ===== Stage navigation: Model / Run / Results ===== */
+
+/* Stage switch stays centred whatever the file name's length */
+.app-header-stages {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+
+.header-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.header-side-right {
+  justify-content: flex-end;
+}
+
+.stage-switch {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  flex-shrink: 0;
+}
+
+.stage-btn {
+  --stage: var(--accent);
+  padding: 5px 18px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.stage-run { --stage: var(--green); }
+.stage-results { --stage: var(--magenta); }
+.stage-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.stage-btn.active {
+  color: var(--bg-primary);
+  background: var(--stage);
+}
+.stage-btn:focus-visible,
+.sub-tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.sub-tabs {
+  --stage: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 20px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  min-height: 34px;
+}
+.sub-tabs-run { --stage: var(--green); }
+.sub-tabs-results { --stage: var(--magenta); }
+
+.sub-tab-list {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.sub-tab {
+  padding: 8px 14px 6px;
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  background: transparent;
+  color: var(--text-muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+.sub-tab:hover {
+  color: var(--text-primary);
+}
+.sub-tab.active {
+  color: var(--text-primary);
+  border-bottom-color: var(--stage);
+  font-weight: 600;
+}
+
+.sub-tabs-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.app-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ===== Open menu ===== */
+
+.open-menu {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.open-menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 50;
+  width: max-content;
+  padding: 4px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+}
+
+.open-menu-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 7px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  text-align: left;
+}
+.open-menu-item:hover,
+.open-menu-item:focus-visible {
+  background: var(--bg-hover);
+  outline: none;
+}
+
+.open-menu-item span:first-child {
+  white-space: nowrap;
+}
+
+.open-menu-hint {
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* ===== Run pages ===== */
+
+.sim-weather-default {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.run-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 16px 24px;
+  overflow: auto;
+  color: var(--text-primary);
+}
+
+.run-section h3 {
+  margin: 0 0 10px;
+  font-size: 15px;
+}
+
+.run-settings {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 10px 20px;
+  margin: 0 0 14px;
+  font-size: 13px;
+  align-items: baseline;
+}
+.run-settings dt {
+  color: var(--text-secondary);
+}
+.run-settings dd {
+  margin: 0;
+  min-width: 0;
+}
+.run-settings code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.run-settings .hint,
+.run-actions .hint,
+.run-log-section .hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin: 4px 0 0;
+}
+
+.run-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.run-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.run-log-section {
+  flex: 1;
+  min-height: 200px;
+  display: flex;
+  flex-direction: column;
+}
+
+.simulation-output-full {
+  flex: 1;
+  max-height: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.run-parametric-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.run-parametric-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-secondary);
+  flex-wrap: wrap;
+}
+.run-parametric-header .sp {
+  flex: 1;
+}
+
+/* ===== Geometry view ===== */
+
+.geometry-legend {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  padding: 8px 10px;
+  background: rgba(26, 27, 38, 0.85);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 50%;
+  overflow: auto;
+}
+
+.geometry-legend-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+}
+
+.geometry-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.geometry-hover {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  padding: 4px 10px;
+  background: rgba(26, 27, 38, 0.9);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--text-primary);
+  pointer-events: none;
+}
+
+.geometry-info {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  width: 280px;
+  padding: 10px 12px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.geometry-info-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.geometry-info dl {
+  margin: 0;
+  display: grid;
+  gap: 3px;
+}
+.geometry-info dl > div {
+  display: grid;
+  grid-template-columns: 90px minmax(0, 1fr);
+  gap: 8px;
+}
+.geometry-info dt {
+  color: var(--text-muted);
+}
+.geometry-info dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.geometry-info-hint {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
 }
