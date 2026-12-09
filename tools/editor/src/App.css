@@ -3336,3 +3336,114 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--bg-tertiary);
   border-radius: 4px;
 }
+
+.uncertainty-banner {
+  margin: 8px 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  border-left: 3px solid var(--yellow);
+  background: var(--bg-tertiary);
+  border-radius: 0 4px 4px 0;
+}
+
+.uncertainty-banner-error {
+  border-left-color: var(--red);
+}
+
+.uncertainty-chart-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+.uncertainty-chart-controls label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.uncertainty-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 14px;
+}
+
+.uncertainty-chart {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+}
+
+.uncertainty-section .uncertainty-chart h4 {
+  margin: 0 0 2px;
+}
+
+.uncertainty-chart .hint {
+  margin: 0 0 6px;
+  font-size: 11px;
+}
+
+.uncertainty-details {
+  margin-top: 14px;
+}
+
+.uncertainty-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+
+.uncertainty-runs-wrap {
+  max-height: 420px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.uncertainty-runs th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-secondary);
+  white-space: nowrap;
+}
+
+.uncertainty-runs th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+
+.uncertainty-runs th.sortable:hover {
+  color: var(--text-primary);
+}
+
+.uncertainty-runs td {
+  white-space: nowrap;
+}
+
+.uncertainty-runs .col-group-start {
+  border-left: 1px solid var(--border);
+}
+
+.uncertainty-runs .sort-mark {
+  color: var(--accent);
+}
+
+.uncertainty-runs tr.run-base td {
+  font-weight: 600;
+}
+
+.uncertainty-runs tr.run-failed td {
+  color: var(--text-muted);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+
+.uncertainty-runs td.run-status-failed {
+  color: var(--red);
+  font-weight: 600;
+  cursor: help;
+}
