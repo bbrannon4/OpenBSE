@@ -17,6 +17,7 @@ import {
   tornadoBars,
 } from "../lib/uncertain";
 import type { RunRow, UncertaintyRuns, UncertaintySummary } from "../lib/uncertain";
+import { chartTheme } from "../lib/chart-theme";
 
 echarts.use([
   BarChart,
@@ -34,18 +35,17 @@ type Colors = ReturnType<typeof themeColors>;
 
 /** Chart colours from the editor's theme variables, so the charts follow the theme. */
 function themeColors() {
-  const cs = getComputedStyle(document.documentElement);
-  const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const t = chartTheme();
   return {
-    text: v("--text-primary", "#c0caf5"),
-    secondary: v("--text-secondary", "#9aa5ce"),
-    border: v("--border", "#2f3146"),
-    panel: v("--bg-secondary", "#1f2033"),
-    accent: v("--accent", "#7aa2f7"),
-    low: v("--cyan", "#7dcfff"),
-    high: v("--orange", "#ff9e64"),
-    percentile: v("--magenta", "#bb9af7"),
-    median: v("--green", "#9ece6a"),
+    text: t.text,
+    secondary: t.secondary,
+    border: t.border,
+    panel: t.panel,
+    accent: t.accent,
+    low: t.cyan,
+    high: t.orange,
+    percentile: t.magenta,
+    median: t.green,
   };
 }
 
