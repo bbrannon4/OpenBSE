@@ -1421,7 +1421,7 @@ Every mode starts with the base case as run 0.
 | Mode | Runs | What it gives |
 |---|---|---|
 | `oat` (default) | 2n + 1 | One-at-a-time screening: each input at its min and at its max, the others at base. Inputs are ranked by swing, `y(max) − y(min)`. |
-| `factorial` | 3ⁿ | Every combination of min, base and max. Inputs are ranked by main effect: the mean result at max minus the mean at min. Refused above `max_runs` (default 500); use `lhs` instead. |
+| `factorial` | 3ⁿ | Every combination of min, base and max. Inputs are ranked by main effect: the mean result at max minus the mean at min. Each added input triples the run count; `lhs` covers many inputs in fewer runs. |
 | `lhs` | N + 1 | Latin hypercube sampling: each input's range is cut into N equal-probability bins and each bin is sampled once. Statistics describe the spread of results; inputs are ranked by Spearman rank correlation. |
 
 `--samples unlimited` runs Latin hypercube blocks (`block_size`, default 20) until you press Ctrl-C. Ctrl-C stops any analysis after the current run; press it again to stop at once. Every finished run is kept either way.
@@ -1431,7 +1431,7 @@ Every mode starts with the base case as run 0.
 | `mode` / `--mode` | `oat` | `oat`, `factorial` or `lhs` |
 | `samples` / `--samples` | 10 per input, at least 20 | `lhs` sample count, or `unlimited` |
 | `seed` / `--seed` | 1 | `lhs` random seed |
-| `max_runs` / `--max-runs` | 500 | upper limit for `factorial` |
+| `max_runs` / `--max-runs` | none | optional upper limit for `factorial`; a larger design is refused before anything runs |
 | `block_size` / `--block-size` | 20 | samples per block with `unlimited` |
 | `hourly_csv` / `--hourly` | false | also write each run's hourly CSV |
 

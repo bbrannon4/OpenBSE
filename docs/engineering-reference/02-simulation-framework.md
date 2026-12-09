@@ -475,7 +475,7 @@ analysis about the base case.
 **Full factorial** (`factorial`, $3^n$ runs). Every combination of the levels
 $\{x^0_i, a_i, b_i\}$. The main effect of input $i$ is
 $\bar{y}\,|_{x_i = b_i} - \bar{y}\,|_{x_i = a_i}$, the mean over the runs at
-each level. The design is refused above `max_runs` (default 500).
+each level. If `max_runs` is set, a larger design is refused before any run.
 
 **Latin hypercube** (`lhs`; @mckay1979). For $N$ samples, each input's range is
 divided into $N$ intervals of equal probability. Sample $k$ of input $i$ is

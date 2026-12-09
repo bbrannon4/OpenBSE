@@ -43,7 +43,7 @@ export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenRe
         : settings.samples === "unlimited"
           ? null
           : (settings.samples ?? Math.max(10 * n, 20)) + 1;
-  const maxRuns = settings.max_runs ?? 500;
+  const maxRuns = settings.max_runs;
 
   // The analysis runs in the App's run hook, so it carries on when this page closes.
   const running = sim.status === "running";
@@ -73,7 +73,7 @@ export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenRe
     onModelChange(setAtPath(model, entry.path, { [UNCERTAIN_KEY]: spec }));
   };
 
-  const tooMany = mode === "factorial" && plannedRuns !== null && plannedRuns > maxRuns;
+  const tooMany = mode === "factorial" && maxRuns !== undefined && plannedRuns !== null && plannedRuns > maxRuns;
   const invalid = entries.some((e) => rangeErrors(e.spec).length > 0);
 
   return (
@@ -209,7 +209,7 @@ export function UncertaintyView({ model, modelPath, sim, onModelChange, onOpenRe
         </div>
         <p className="hint">
           {MODE_HELP[mode]} {plannedRuns === null ? "Runs until stopped." : `${plannedRuns} runs.`}
-          {tooMany && ` That is above max_runs (${maxRuns}): use Latin hypercube, or raise max_runs in the YAML.`}
+          {tooMany && ` That is above max_runs (${maxRuns}): use Latin hypercube, or raise or remove max_runs in Model › Inputs › Uncertainty.`}
         </p>
         <div className="uncertainty-run">
           <button
