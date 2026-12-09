@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Editor: the Energy and Time Series charts hard-coded dark-theme colours. They now read the theme variables on `:root` through a shared helper (`src/lib/chart-theme.ts`), as the uncertainty charts do, so they follow a light palette.
 - Editor: Parametric results reset the ticked runs each time another run's CSV finished loading; unticked runs now stay unticked. This came out of fixing the editor's five ESLint errors (Parametric, Variable Browser, Uncertainty), with no rules disabled.
 - Editor: switching away from the Edit tab during a run lost its log, and the finished run's results were not loaded.
+- The zone rows of `<stem>_system_sizing.csv` came out in a different order on every run, so identical runs wrote different files. They now follow the model's zone order, and the system airflow is summed in that order.
 - Parametric runs wrote each run's results twice (`<run>.csv` and `<stem>_<run>_results.csv`) and kept every run's timestep results in memory until the end. Each run now writes `<stem>_<run>_results.csv` once and frees its results.
 
 ## [0.8.1] - 2026-11-26
